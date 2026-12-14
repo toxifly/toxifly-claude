@@ -307,22 +307,22 @@ def test_done_rearms_when_the_tmux_session_is_recreated():
     w = {"name": "j", "log": "/x", "done": "END", "tmux": "j", "stall_min": 0}
     st = {}
     ev = evaluator(st, 0)
-    ev.job(w, {"done": ["END 1"], "created": {"tmux": 500}, "alive": {"tmux": True}}, None)
+    ev.job(w, {"done": ["END 1"], "tmux_created": 500, "alive": {"tmux": True}}, None)
     assert ev.events == ["j done: END 1"], ev.events
     for minute in range(2, 60, 2):  # finished, session left open or closed: reported once
         ev = evaluator(st, minute)
-        ev.job(w, {"created": {"tmux": 500}, "alive": {"tmux": minute < 30}} if minute < 30
+        ev.job(w, {"tmux_created": 500, "alive": {"tmux": minute < 30}} if minute < 30
                else {"alive": {"tmux": False}}, None)
         assert not ev.events and ev.status["j"].startswith("done"), (minute, ev.events, ev.status)
     t_new = 1_000_000 + 61 * 60  # recreated under the same name
     ev = evaluator(st, 62)
-    ev.job(w, {"created": {"tmux": t_new}, "alive": {"tmux": True}}, None)
+    ev.job(w, {"tmux_created": t_new, "alive": {"tmux": True}}, None)
     assert not ev.events and "re-armed: tmux j recreated" in ev.status["j"], (ev.events, ev.status)
     ev = evaluator(st, 64)
-    ev.job(w, {"created": {"tmux": t_new}, "alive": {"tmux": False}}, None)
+    ev.job(w, {"tmux_created": t_new, "alive": {"tmux": False}}, None)
     assert ev.events == ["j: tmux j gone"], ev.events  # running again: its alarms are back
     ev = evaluator(st, 66)
-    ev.job(w, {"done": ["END 2"], "created": {"tmux": t_new}, "alive": {"tmux": True}}, None)
+    ev.job(w, {"done": ["END 2"], "tmux_created": t_new, "alive": {"tmux": True}}, None)
     assert ev.events == ["j done: END 2"], ev.events
 
 
@@ -338,7 +338,7 @@ def test_remote_reads_the_tmux_session_creation_time():
         pids, alive, created = remote.roots({"tmux": "j"})
     finally:
         os.environ["PATH"] = path
-    assert alive == {"tmux": True} and created == {"tmux": 1765000000} and pids, (pids, created)
+    assert alive == {"tmux": True} and created == 1765000000 and pids, (pids, created)
 
 
 def test_check_warns_when_a_done_job_writes_again():
@@ -349,11 +349,99 @@ def test_check_warns_when_a_done_job_writes_again():
     append_later("STAGEDONE", log=log)
     assert "job done" in tick("run")
     assert "marked done" not in tick("check")
-    time.sleep(1.1)
     log.write_text(log.read_text() + "trailing line\n")
+    assert "marked done" not in tick("check")  # a line soon after the done line is part of it
+    later = time.time() + 600
+    os.utime(log, (later, later))
     out = tick("check")
-    assert "warning: marked done at" in out and "log written" in out, out
+    assert "warning: marked done at" in out and "log was written 10m after" in out, out
 
+
+def scan_poll(st, w, minute):
+    """One poll of a log job in-process, as `tick run` does it."""
+    from claude_tick import remote
+    from claude_tick.watch import patterns
+    js = st.get("jobs", {}).get(wid(w), {})
+    r = remote.scan_logs(w["log"], js.get("offs"), patterns(w), js.get("heads"), js.get("paths"))
+    ev = evaluator(st, minute)
+    ev.job(w, r, None)
+    return ev
+
+
+def wid(w):
+    from claude_tick.watch import wid as job_id
+    return job_id(w)
+
+
+def test_a_log_rewritten_whole_reports_its_done_line_once():
+    d = TMP / "whole"
+    d.mkdir()
+    status, w, st = d / "status.txt", {"name": "j", "log": str(d / "status.txt"),
+                                       "done": "ALL DONE", "stall_min": 0}, {}
+
+    def rewrite(text):  # a status file replaced atomically: a new inode every time
+        tmp = d / "status.tmp"
+        tmp.write_text(text)
+        tmp.replace(status)
+
+    rewrite("running 1/3\n")
+    scan_poll(st, w, 0)
+    rewrite("running 3/3\nALL DONE\n")
+    assert scan_poll(st, w, 2).events == ["j done: ALL DONE"]
+    for minute in range(4, 30, 2):  # same start, then a start that changes on every write
+        rewrite("running 3/3\nALL DONE\n" if minute < 16 else f"updated {minute}\nALL DONE\n")
+        ev = scan_poll(st, w, minute)
+        assert not ev.events and ev.status["j"] == "done", (minute, ev.events, ev.status)
+
+
+def test_a_rotated_log_does_not_rearm_a_finished_job():
+    d = TMP / "rotdone"
+    d.mkdir()
+    w, st = {"name": "j", "log": f"{d}/train.log*", "done": "FINISHED", "stall_min": 0}, {}
+    (d / "train.log").write_text("start\n")
+    scan_poll(st, w, 0)
+    (d / "train.log").write_text("start\nFINISHED\n")
+    assert scan_poll(st, w, 2).events == ["j done: FINISHED"]
+    (d / "train.log").rename(d / "train.log.1")
+    (d / "train.log").write_text("")
+    ev = scan_poll(st, w, 4)
+    assert not ev.events and ev.status["j"] == "done" and not ev.rearmed, (ev.status, ev.rearmed)
+
+
+def test_a_log_rewritten_in_place_past_its_old_size_rearms():
+    log = TMP / "regrow.log"
+    w, st = {"name": "j", "log": str(log), "done": "STAGEDONE", "stall_min": 0}, {}
+    log.write_text("start\n")
+    scan_poll(st, w, 0)
+    log.write_text("start\nSTAGEDONE 1\n")
+    assert scan_poll(st, w, 2).events == ["j done: STAGEDONE 1"]
+    ino = log.stat().st_ino
+    log.write_text("restarted with a longer first line\nstep\nstep\nSTAGEDONE 1\n")  # `>` and rerun
+    assert log.stat().st_ino == ino
+    ev = scan_poll(st, w, 4)
+    assert ev.events == ["j done: STAGEDONE 1"] and "rewritten" in ev.rearmed["j"], (ev.events, ev.rearmed)
+
+
+def test_done_compares_host_times_with_the_host_clock():
+    w, t0 = {"name": "j", "log": "/x", "done": "END", "tmux": "j", "stall_min": 0}, 1_000_000
+    st = {}
+    evaluator(st, 0).job(w, {"done": ["END"], "now": t0, "mtime": t0}, None)
+    for after, stale in ((60, False), (600, True)):  # trailing lines vs writing again
+        ev = evaluator(st, 2)
+        ev.job(w, {"now": t0 + 120, "mtime": t0 + after}, None)
+        assert ("j" in ev.stale) == stale, (after, ev.stale)
+    behind = t0 - 3600  # the job's host runs an hour behind: a session made after done re-arms
+    st = {}
+    evaluator(st, 0).job(w, {"done": ["END"], "now": behind}, None)
+    ev = evaluator(st, 10)
+    ev.job(w, {"now": behind + 600, "tmux_created": behind + 300, "alive": {"tmux": True}}, None)
+    assert "tmux j recreated" in ev.rearmed.get("j", ""), ev.rearmed
+    ahead = t0 + 3600  # an hour ahead: the session seen at done is not newer than done
+    st = {}
+    evaluator(st, 0).job(w, {"done": ["END"], "now": ahead, "tmux_created": ahead - 60}, None)
+    ev = evaluator(st, 10)
+    ev.job(w, {"now": ahead + 600, "tmux_created": ahead - 60, "alive": {"tmux": True}}, None)
+    assert not ev.stale and not ev.rearmed and ev.status["j"] == "done", (ev.stale, ev.status)
 
 def tick_as(session, *args, home=None):
     env = {**ENV, "CLAUDE_CODE_SESSION_ID": session, **({"HOME": str(home)} if home else {})}
@@ -401,6 +489,21 @@ def test_a_continued_session_is_offered_the_earlier_watch_file():
     assert p.returncode != 0 and "exists" in p.stderr, p.stderr
     p = tick_as("other-a", "adopt", "stale-a", home=home)  # an explicit id: any age
     assert p.returncode == 0, p.stderr
+
+
+def test_adopt_needs_an_id_when_the_project_is_unknown():
+    home, state = TMP / "home2", TMP / "state"
+    (home / ".claude" / "projects" / "proj-c").mkdir(parents=True)
+    (home / ".claude" / "projects" / "proj-c" / "elsewhere-c.jsonl").write_text("")
+    (state / "elsewhere-c").mkdir(parents=True)
+    (state / "elsewhere-c" / "watch.toml").write_text(f'[[watch]]\nname = "c"\nlog = "{LOG}"\n')
+    p = tick_as("no-transcript", "adopt", home=home)
+    assert p.returncode != 0 and "project is unknown" in p.stderr and "elsewhere-c" in p.stderr, p.stderr
+    assert not (state / "no-transcript" / "watch.toml").exists()
+    p = tick_as("no-transcript", "run", home=home)
+    assert p.returncode == 2 and "project is unknown" in p.stdout, p.stdout
+    p = tick_as("no-transcript", "adopt", "elsewhere-c", home=home)
+    assert p.returncode == 0 and (state / "no-transcript" / "watch.toml").exists(), p.stderr
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):

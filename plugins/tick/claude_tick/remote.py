@@ -2,13 +2,16 @@
 
 Input (appended by probe.py as `main(<spec>)`):
   {"since": epoch, "sample_s": 2, "jobs": {id: {"log": glob, "offs": {file id: offset} or null,
+   "heads": {file id: [n, hash of first n bytes]}, "paths": {path: file id},
    "pats": {kind: regex}, "activity", "tmux", "pgrep", "inbox"}}}
 `offs` null means the first poll: every file is a baseline (only the newest one's tail is read,
 for the current progress and count). Later, files not in `offs` are new and read in full.
-Out: per job the log hits, `files` (new offsets), `paths` ({path: file id}), `truncated` (paths
-that shrank below their offset), `alive` and `created` (tmux session creation time), `cores`.
+Out: per job `now` (this host's clock), the log hits, `files` (new offsets), `paths` and `heads`
+(for the next poll), `truncated` and `replaced` (below), `alive`, `tmux_created` (the tmux
+session's creation time), `cores`.
 """
 import glob
+import hashlib
 import json
 import os
 import re
@@ -19,6 +22,7 @@ import time
 MAX_SCAN = 64 << 20
 MAX_FILES = 200
 SEED_TAIL = 1 << 20
+HEAD = 256
 KEEP = {"fail": 20, "done": 5, "errors": 3}
 
 
@@ -74,10 +78,25 @@ def read(path, off, rx, hits):
     return off
 
 
-def scan_logs(pattern, offs, pats):
+def head(path, n):
+    with open(path, "rb") as f:
+        return hashlib.sha1(f.read(n)).hexdigest()[:16]
+
+
+def changed(path, size, was):
+    """True when the file no longer starts with the bytes hashed in `was` ([n, hash])."""
+    return bool(was) and (size < was[0] or head(path, was[0]) != was[1])
+
+
+def scan_logs(pattern, offs, pats, heads=None, paths=None):
     """Offsets are keyed by file identity (device:inode), so a rotated file keeps its place
     and a new file at an old path is read from the start. Files are read oldest first, so
-    the newest progress and count win; the newest get the read budget."""
+    the newest progress and count win; the newest get the read budget.
+    A known file that shrank below its offset or whose first bytes changed was rewritten in
+    place (`truncated`) and is read from the start. A new file at a path whose old file is gone
+    `replaced` it when it is shorter than the old offset or starts differently; a renamed old
+    file (rotation) or a whole rewrite that keeps the start is neither."""
+    heads, paths = heads or {}, paths or {}
     files = []
     for p in glob.glob(pattern, recursive=True):
         try:
@@ -90,7 +109,19 @@ def scan_logs(pattern, offs, pats):
     if not files:
         return {"missing": True, "files": offs or {}}
     out = {"mtime": files[-1][0], "files": {}, "paths": {p: fid for _, p, fid, _ in files},
-           "truncated": []}
+           "heads": {}, "truncated": [], "replaced": []}
+    present = set(out["paths"].values())
+    for _, p, fid, size in files:
+        try:
+            out["heads"][fid] = [min(HEAD, size), head(p, min(HEAD, size))]
+            prev = paths.get(p)
+            if offs is not None and fid in offs and (offs[fid] > size or changed(p, size, heads.get(fid))):
+                out["truncated"].append(p)
+            elif offs and prev and prev != fid and prev not in present and (
+                    size < offs.get(prev, 0) or changed(p, size, heads.get(prev))):
+                out["replaced"].append(p)
+        except OSError:
+            continue
     try:
         rx = compile_pats(pats)
     except re.error as e:
@@ -101,8 +132,7 @@ def scan_logs(pattern, offs, pats):
     for _, p, fid, size in reversed(files):
         off = None if offs is None else offs.get(fid, 0)
         if off is not None:
-            if off > size:
-                out["truncated"].append(p)
+            if p in out["truncated"]:
                 off = 0
             if size - off > budget:
                 hits["skipped"] += size - off - budget
@@ -152,7 +182,7 @@ def tree(roots, kids):
 
 def roots(job):
     """Root pids, alive flags for tmux/pgrep, and when the tmux session was created."""
-    pids, alive, created = [], {}, {}
+    pids, alive, created = [], {}, None
     if job.get("tmux"):
         rows = [line.split() for line in sh("tmux", "list-panes", "-s", "-t", "=" + job["tmux"], "-F",
                                             "#{pane_pid} #{session_created}").splitlines()]
@@ -160,8 +190,7 @@ def roots(job):
         alive["tmux"] = bool(found)
         pids += found
         stamps = [int(r[1]) for r in rows if len(r) > 1 and r[1].isdigit()]
-        if stamps:
-            created["tmux"] = max(stamps)
+        created = max(stamps, default=None)
     if job.get("pgrep"):
         found = sh("pgrep", "-x", job["pgrep"]).split()
         alive["pgrep"] = bool(found)
@@ -188,9 +217,10 @@ def main(spec):
     kids, cpu0 = proc_table()
     trees = {}
     for i, job in jobs.items():
-        r = res[i] = {}
+        r = res[i] = {"now": time.time()}
         if job.get("log"):
-            r.update(scan_logs(job["log"], job.get("offs"), job.get("pats", {})))
+            r.update(scan_logs(job["log"], job.get("offs"), job.get("pats", {}),
+                               job.get("heads"), job.get("paths")))
         if job.get("activity"):
             r["act"] = max(map(mtime, glob.glob(job["activity"], recursive=True)), default=0)
         if job.get("inbox"):
@@ -202,7 +232,7 @@ def main(spec):
         if job.get("tmux") or job.get("pgrep"):
             pids, r["alive"], created = roots(job)
             if created:
-                r["created"] = created
+                r["tmux_created"] = created
             if pids:
                 trees[i] = tree(pids, kids)
                 r["on_gpu"] = bool(trees[i] & gpu_pids) if pids_known else None

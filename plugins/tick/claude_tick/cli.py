@@ -44,30 +44,34 @@ def project_of(session):
     return Path(path).parent.name if path else None
 
 
-def siblings(session, now=None):
-    """Other sessions' watch files changed within SIBLING_H hours, newest first. A continued
+def siblings(session):
+    """Other sessions' watch files changed within SIBLING_H hours: whether this session's
+    project is known, and (session, age in seconds) pairs, newest first. A continued
     conversation gets a new session id, so its watch file stays behind under the old one.
-    When this session's project is known, only sessions of the same project count."""
-    now = now or time.time()
+    When the project is known, only sessions of the same project count."""
     mine, found = project_of(session), []
     for d in state_root().iterdir():
         w = d / "watch.toml"
         if d.name == session or not w.is_file():
             continue
-        age = now - w.stat().st_mtime
+        age = time.time() - w.stat().st_mtime
         if age <= SIBLING_H * 3600 and (mine is None or project_of(d.name) == mine):
-            found.append((age, d.name))
-    return [name for _, name in sorted(found)]
+            found.append((d.name, age))
+    return mine is not None, sorted(found, key=lambda x: x[1])
 
 
 def sibling_help(session):
-    """The adopt suggestion for the most recent sibling, None when there is none."""
-    found = siblings(session)
+    """The adopt suggestion, None when no other session has a recent watch file."""
+    known, found = siblings(session)
     if not found:
         return None
-    age = span(time.time() - (state_root() / found[0] / "watch.toml").stat().st_mtime)
-    return (f"session {found[0]} has one, changed {age} ago (continued "
-            f"conversation?): `tick adopt {found[0]}` copies it here")
+    if known:
+        name, age = found[0]
+        return (f"session {name} has one, changed {span(age)} ago (continued conversation?): "
+                f"`tick adopt {name}` copies it here")
+    recent = ", ".join(f"{name} ({span(age)} ago)" for name, age in found[:3])
+    return (f"this session's project is unknown; recent watch files of any project: {recent}: "
+            f"`tick adopt <id>` copies the one that belongs here")
 
 
 def watched(cfg, st):
@@ -83,10 +87,12 @@ def cmd_adopt(sd, session, source):
     if watch.exists() and watch.read_text() != TEMPLATE.read_text():
         sys.exit(f"{watch} exists and was edited; remove it first to adopt another one")
     if not source:
-        found = siblings(session)
+        known, found = siblings(session)
         if not found:
             sys.exit(f"no other session of this project changed its watch file within {SIBLING_H} h")
-        source = found[0]
+        if not known:
+            sys.exit(sibling_help(session))
+        source = found[0][0]
     src = state_root() / source
     if source == session or not (src / "watch.toml").is_file():
         sys.exit(f"no watch file in session {source}")
@@ -146,7 +152,8 @@ def poll(cfg, st, now):
     status = {}
     for host, watches in by_host.items():
         spec = {"since": st.get("inbox_since", now), "jobs": {
-            str(i): {"log": w.get("log"), "offs": st["jobs"].get(wid(w), {}).get("offs"),
+            str(i): {"log": w.get("log"), **{k: st["jobs"].get(wid(w), {}).get(k)
+                                              for k in ("offs", "heads", "paths")},
                      "pats": patterns(w), "activity": w.get("activity"), "tmux": w.get("tmux"),
                      "pgrep": w.get("pgrep"), "inbox": w.get("inbox")}
             for i, w in enumerate(watches)}}
@@ -201,9 +208,12 @@ def status_line(status):
     return ", ".join(f"{k} {v}" for k, v in status.items())
 
 
-def nothing_to_watch(sd, now):
-    finish(sd, f"STOPPED {hhmm(now)} | the watch file has no [[watch]], [[gpu]] or pending "
-               f"[[due]] entry: add one to {sd / 'watch.toml'} before `tick run`")
+NOTHING_TO_WATCH = "the watch file has no [[watch]], [[gpu]] or pending [[due]] entry: add one to {}"
+
+
+def stopped(sd, msg):
+    """`tick run` with nothing to wait for: say so at once instead of sleeping."""
+    finish(sd, f"STOPPED {hhmm(time.time())} | {msg}")
     sys.exit(2)
 
 
@@ -212,7 +222,7 @@ def cmd_run(sd, session):
     st, t0 = load_state(sd), time.time()
     cfg = load_cfg(sd)
     if not watched(cfg, st):
-        nothing_to_watch(sd, t0)
+        stopped(sd, NOTHING_TO_WATCH.format(sd / "watch.toml"))
     prune(cfg, st)
     cap, p, nxt = decide(cfg, st, session, t0)
     soft, soft_since = [], None
@@ -224,7 +234,7 @@ def cmd_run(sd, session):
             finish(sd, f"DUE {hhmm(now)} | watch.toml unreadable: {e}")
             return
         if not watched(cfg, st):
-            nothing_to_watch(sd, now)
+            stopped(sd, NOTHING_TO_WATCH.format(sd / "watch.toml"))
         ev, status = poll(cfg, st, now)
         save_state(sd, st)
         if ev.soft:
@@ -281,7 +291,7 @@ def cmd_check(sd, session):
             print(f"    re-armed: {ev.rearmed[w['name']]}")
         if w["name"] in ev.stale:
             print(f"    warning: {ev.stale[w['name']]}: running again? A restarted job "
-                  f"re-arms when its log is truncated or replaced or its tmux session recreated")
+                  f"re-arms when its log is rewritten from the start or its tmux session recreated")
         for problem in review(w):
             print(f"    warning: {problem}")
     print("  new since the last poll: " + ("; ".join(ev.events + ev.soft) or "nothing"))
@@ -316,8 +326,7 @@ def main(argv=None):
         msg = f"no watch file for session {a.session}; " + (
             f"{hint}, or `tick init` starts a new one" if hint else f"run `tick init` and edit {watch}")
         if a.command == "run":
-            finish(sd, f"STOPPED {hhmm(time.time())} | {msg}")
-            sys.exit(2)
+            stopped(sd, msg)
         sys.exit(msg)
     elif a.command == "run":
         cmd_run(sd, a.session)

@@ -10,7 +10,7 @@ description: Wait on long-running work (training, evaluations, builds, other mac
 - `NOTHING …`: the keep-warm timer ran out and nothing happened.
 - `DUE …`: the line names what needs you: a `done`/`fail`/error line, a process gone, a hang (silent log, or no `progress` line, past a limit learned from the job's rhythm), a job or GPU idle, an `eta` missed or one the measured pace can't meet, a `[[due]]` time, inbox files, or a host unreachable.
 
-Each condition is reported once and re-arms when it clears (`tick check` lists the active ones). A `done` job stays quiet until it is evidently running again: its log truncated or replaced, or its tmux session recreated; then its next `done` line is reported again (`tick check` warns when a done job's log or session changes without that). The tick also picks its sleep: it wakes every 54 minutes to keep the prompt cache warm while the next expected event is near, and sleeps through idle compaction when it is far.
+Each condition is reported once and re-arms when it clears (`tick check` lists the active ones). A `done` job stays quiet until it is evidently running again: its log rewritten from the start (a rotated log or a file rewritten whole with the same done line doesn't count), or its tmux session recreated; then its next `done` line is reported again (`tick check` warns when a done job's session is newer or its log is written well after the done line without that). The tick also picks its sleep: it wakes every 54 minutes to keep the prompt cache warm while the next expected event is near, and sleeps through idle compaction when it is far.
 
 ## Setup
 
@@ -24,7 +24,7 @@ Run each long job in its own tmux session named after it, not in another Claude 
 2. `tick check` probes once without consuming events and warns about every weak spot. Fix each warning, or add it to the job's `skip_checks` with a comment saying why.
 3. Start `tick run` with the Bash tool, `run_in_background: true`. With no watch file or nothing in it, it stops at once with a `STOPPED` line.
 
-The watch file belongs to the session id. A continued conversation gets a new id: `tick run`, `check` and `init` then name the earlier session's watch file (same project, changed within 48 h), and `tick adopt [<id>]` copies it and its state here.
+The watch file belongs to the session id. A continued conversation gets a new id: `tick run`, `check` and `init` then name the earlier session's watch file (same project, changed within 48 h), and `tick adopt [<id>]` copies it and its state here (the id is required when this session's project can't be told).
 
 ## ETAs
 

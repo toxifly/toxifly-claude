@@ -27,6 +27,8 @@ BUSY_GPU = 10
 RUNNING_ONLY = ("stalled", "idle", "noprogress", "overdue", "late")
 MIN_PACE_S = 2400
 LATE_MARGIN = 0.15
+TRAILING_S = 300  # log lines this soon after the done line are part of the finish
+DONE_KEYS = ("done", "done_at", "done_host", "done_tmux", "done_mtime", "done_line")
 
 
 def parse_time(s):
@@ -114,8 +116,7 @@ class Evaluator:
         if "files" in r:
             self.latch(f"missing:{name}", f"{name}: no log matches {w.get('log')}", "missing" in r)
             js["offs"] = r["files"]
-        if "paths" in r:
-            js["paths"] = r["paths"]
+        js.update({k: r[k] for k in ("paths", "heads") if k in r})
         finished = js.get("done", False)
         if finished:
             self._stale(w, r, js)
@@ -153,36 +154,38 @@ class Evaluator:
 
     def _rearm(self, w, r, js):
         """A finished job that is evidently running again is watched again, so its next done
-        line is reported: a log file shrank below the read offset or a new file took its path,
-        or the tmux session is not the one seen when done was recorded."""
+        line is reported: a log file rewritten in place, or a tmux session that is not the one
+        seen when done was recorded. A log file replaced at its path counts too, unless this
+        poll shows the recorded done line again (a file rewritten whole, not a restart). Times
+        from the job's host are compared with that host's clock only."""
         if not js.get("done"):
             return
-        js.setdefault("done_at", self.now)  # done recorded by an older version
-        created = r.get("created", {}).get("tmux")
-        if "done_tmux" not in js:
-            js["done_tmux"] = created
-        old = js.get("paths", {})
-        why = [f"{p} truncated" for p in r.get("truncated", [])[:1]]
-        why += [f"{p} replaced" for p, fid in r.get("paths", {}).items()
-                if p in old and old[p] != fid][:1]
+        created = r.get("tmux_created")
+        for k, v in (("done_at", self.now), ("done_host", r.get("now", self.now)),
+                     ("done_tmux", created), ("done_mtime", r.get("mtime"))):
+            js.setdefault(k, v)  # done recorded by an older version: from now on
+        why = [f"{p} rewritten" for p in r.get("truncated", [])[:1]]
         seen = js["done_tmux"]
-        if created and created != seen and (seen or created > js["done_at"]):
+        if created and created != seen and (seen or created > js["done_host"]):
             why.append(f"tmux {w['tmux']} recreated")
+        if not why and js.get("done_line") not in r.get("done", []):
+            why = [f"{p} replaced" for p in r.get("replaced", [])[:1]]
         if why:
-            for k in ("done", "done_at", "done_tmux"):
+            for k in DONE_KEYS:
                 js.pop(k, None)
             self.rearmed[w["name"]] = ", ".join(why)
 
     def _stale(self, w, r, js):
-        """Signs that a job marked done runs again, for `tick check` (a missed re-arm)."""
-        created, at = r.get("created", {}).get("tmux"), js.get("done_at", self.now)
-        signs = []
-        if created and created > at:
-            signs.append(f"tmux {w['tmux']} created {hhmm(created)}")
-        if r.get("mtime", 0) > at:
-            signs.append(f"log written {hhmm(r['mtime'])}")
+        """Signs that a job marked done runs again, for `tick check` (a missed re-arm): its
+        tmux session is newer than the done time, or its log was written well after it."""
+        created, signs = r.get("tmux_created"), []
+        if created and created > js["done_host"]:
+            signs.append(f"tmux {w['tmux']} newer than that")
+        last = js["done_mtime"]
+        if last and r.get("mtime", 0) > last + TRAILING_S:
+            signs.append(f"its log was written {span(r['mtime'] - last)} after the done line")
         if signs:
-            self.stale[w["name"]] = f"marked done at {hhmm(at)}, but {' and '.join(signs)}"
+            self.stale[w["name"]] = f"marked done at {hhmm(js['done_at'])}, but {' and '.join(signs)}"
 
     def _lines(self, w, r, js):
         name = w["name"]
@@ -190,7 +193,9 @@ class Evaluator:
         for line in r.get("fail", []):
             self.events.append(f"{name} FAIL: {line[:160]}")
         if r.get("done") and not js.get("done"):
-            js.update(done=True, done_at=self.now, done_tmux=r.get("created", {}).get("tmux"))
+            js.update(done=True, done_at=self.now, done_host=r.get("now", self.now),
+                      done_tmux=r.get("tmux_created"), done_mtime=r.get("mtime"),
+                      done_line=r["done"][0])
             self.events.append(f"{name} done: {r['done'][0][:160]}")
         if r.get("nerrors"):
             more = f" (+{r['nerrors'] - 1} more)" if r["nerrors"] > 1 else ""
