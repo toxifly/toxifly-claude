@@ -5,11 +5,14 @@
   tick check   one poll on a copy of the state, full detail (consumes nothing)
   tick plan    the keep-warm vs sleep decision with its numbers
   tick init    create the watch file for this session and print its path
+  tick adopt [ID]  copy the watch file (and state) of an earlier session, by default the
+               most recent one of the same project, e.g. after the conversation was continued
 """
 import argparse
 import copy
 import json
 import os
+import shutil
 import signal
 import sys
 import time
@@ -22,13 +25,76 @@ from .watch import DEFAULTS, Evaluator, hhmm, pace_text, patterns, span, wid
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "examples" / "watch.toml"
+SIBLING_H = 48
+
+
+def state_root():
+    return Path(os.environ.get("CLAUDE_TICK_HOME") or os.path.expanduser("~/.local/state/claude-tick"))
 
 
 def state_dir(session):
-    root = os.environ.get("CLAUDE_TICK_HOME") or os.path.expanduser("~/.local/state/claude-tick")
-    d = Path(root) / session
+    d = state_root() / session
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def project_of(session):
+    """The project directory of a session's transcript, None when there is none."""
+    path = cost.transcript_path(session)
+    return Path(path).parent.name if path else None
+
+
+def siblings(session, now=None):
+    """Other sessions' watch files changed within SIBLING_H hours, newest first. A continued
+    conversation gets a new session id, so its watch file stays behind under the old one.
+    When this session's project is known, only sessions of the same project count."""
+    now = now or time.time()
+    mine, found = project_of(session), []
+    for d in state_root().iterdir():
+        w = d / "watch.toml"
+        if d.name == session or not w.is_file():
+            continue
+        age = now - w.stat().st_mtime
+        if age <= SIBLING_H * 3600 and (mine is None or project_of(d.name) == mine):
+            found.append((age, d.name))
+    return [name for _, name in sorted(found)]
+
+
+def sibling_help(session):
+    """The adopt suggestion for the most recent sibling, None when there is none."""
+    found = siblings(session)
+    if not found:
+        return None
+    age = span(time.time() - (state_root() / found[0] / "watch.toml").stat().st_mtime)
+    return (f"session {found[0]} has one, changed {age} ago (continued "
+            f"conversation?): `tick adopt {found[0]}` copies it here")
+
+
+def watched(cfg, st):
+    """True when the watch file has something to wait for."""
+    fired = st.get("fired", {})
+    return bool(cfg.get("watch") or cfg.get("gpu") or any(
+        f"{d['at']}|{d['what']}" not in fired for d in cfg.get("due", [])))
+
+
+def cmd_adopt(sd, session, source):
+    """Copy another session's watch file and state here; never over an edited watch file."""
+    watch = sd / "watch.toml"
+    if watch.exists() and watch.read_text() != TEMPLATE.read_text():
+        sys.exit(f"{watch} exists and was edited; remove it first to adopt another one")
+    if not source:
+        found = siblings(session)
+        if not found:
+            sys.exit(f"no other session of this project changed its watch file within {SIBLING_H} h")
+        source = found[0]
+    src = state_root() / source
+    if source == session or not (src / "watch.toml").is_file():
+        sys.exit(f"no watch file in session {source}")
+    for name in ("watch.toml", "state.json"):
+        if (src / name).is_file():
+            shutil.copyfile(src / name, sd / name)
+    print(f"copied the watch file of session {source} to {watch}; start `tick run` here, "
+          f"and stop the old session's tick if it still runs")
 
 
 def load_cfg(sd):
@@ -135,10 +201,18 @@ def status_line(status):
     return ", ".join(f"{k} {v}" for k, v in status.items())
 
 
+def nothing_to_watch(sd, now):
+    finish(sd, f"STOPPED {hhmm(now)} | the watch file has no [[watch]], [[gpu]] or pending "
+               f"[[due]] entry: add one to {sd / 'watch.toml'} before `tick run`")
+    sys.exit(2)
+
+
 def cmd_run(sd, session):
     stop_previous(sd)
     st, t0 = load_state(sd), time.time()
     cfg = load_cfg(sd)
+    if not watched(cfg, st):
+        nothing_to_watch(sd, t0)
     prune(cfg, st)
     cap, p, nxt = decide(cfg, st, session, t0)
     soft, soft_since = [], None
@@ -149,6 +223,8 @@ def cmd_run(sd, session):
         except (OSError, ValueError) as e:
             finish(sd, f"DUE {hhmm(now)} | watch.toml unreadable: {e}")
             return
+        if not watched(cfg, st):
+            nothing_to_watch(sd, now)
         ev, status = poll(cfg, st, now)
         save_state(sd, st)
         if ev.soft:
@@ -201,6 +277,11 @@ def cmd_check(sd, session):
                 gap = f", longest normal gap {span(max(g['gaps']))}" if g.get("gaps") else ""
                 parts.append(f"{label} {span(now - g['last'])}{gap}")
         print("  " + ", ".join(filter(None, parts)))
+        if w["name"] in ev.rearmed:
+            print(f"    re-armed: {ev.rearmed[w['name']]}")
+        if w["name"] in ev.stale:
+            print(f"    warning: {ev.stale[w['name']]}: running again? A restarted job "
+                  f"re-arms when its log is truncated or replaced or its tmux session recreated")
         for problem in review(w):
             print(f"    warning: {problem}")
     print("  new since the last poll: " + ("; ".join(ev.events + ev.soft) or "nothing"))
@@ -211,21 +292,33 @@ def cmd_check(sd, session):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tick", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["run", "last", "check", "plan", "init", "path"])
+    ap.add_argument("command", choices=["run", "last", "check", "plan", "init", "path", "adopt"])
+    ap.add_argument("source", nargs="?", help="for adopt: the session id to copy from")
     ap.add_argument("--session", default=os.environ.get("CLAUDE_CODE_SESSION_ID"))
     a = ap.parse_args(argv)
     if not a.session:
         sys.exit("no session id: run inside a Claude Code session or pass --session")
     sd = state_dir(a.session)
     watch = sd / "watch.toml"
-    if a.command in ("init", "path"):
+    if a.command == "adopt":
+        cmd_adopt(sd, a.session, a.source)
+    elif a.command in ("init", "path"):
         if a.command == "init" and not watch.exists():
+            hint = sibling_help(a.session)
+            if hint:
+                print(f"note: {hint}, in place of this template", file=sys.stderr)
             watch.write_text(TEMPLATE.read_text())
         print(watch)
     elif a.command == "last":
         print((sd / "last").read_text().strip() if (sd / "last").exists() else "no run yet")
     elif not watch.exists():
-        sys.exit(f"no watch file; run `tick init` and edit {watch}")
+        hint = sibling_help(a.session)
+        msg = f"no watch file for session {a.session}; " + (
+            f"{hint}, or `tick init` starts a new one" if hint else f"run `tick init` and edit {watch}")
+        if a.command == "run":
+            finish(sd, f"STOPPED {hhmm(time.time())} | {msg}")
+            sys.exit(2)
+        sys.exit(msg)
     elif a.command == "run":
         cmd_run(sd, a.session)
     elif a.command == "check":

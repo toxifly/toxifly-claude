@@ -5,6 +5,8 @@ Input (appended by probe.py as `main(<spec>)`):
    "pats": {kind: regex}, "activity", "tmux", "pgrep", "inbox"}}}
 `offs` null means the first poll: every file is a baseline (only the newest one's tail is read,
 for the current progress and count). Later, files not in `offs` are new and read in full.
+Out: per job the log hits, `files` (new offsets), `paths` ({path: file id}), `truncated` (paths
+that shrank below their offset), `alive` and `created` (tmux session creation time), `cores`.
 """
 import glob
 import json
@@ -87,7 +89,8 @@ def scan_logs(pattern, offs, pats):
     files = sorted(files)[-MAX_FILES:]
     if not files:
         return {"missing": True, "files": offs or {}}
-    out = {"mtime": files[-1][0], "files": {}}
+    out = {"mtime": files[-1][0], "files": {}, "paths": {p: fid for _, p, fid, _ in files},
+           "truncated": []}
     try:
         rx = compile_pats(pats)
     except re.error as e:
@@ -98,7 +101,9 @@ def scan_logs(pattern, offs, pats):
     for _, p, fid, size in reversed(files):
         off = None if offs is None else offs.get(fid, 0)
         if off is not None:
-            off = 0 if off > size else off
+            if off > size:
+                out["truncated"].append(p)
+                off = 0
             if size - off > budget:
                 hits["skipped"] += size - off - budget
                 off = size - budget
@@ -146,17 +151,22 @@ def tree(roots, kids):
 
 
 def roots(job):
-    """Root pids, plus alive flags for tmux/pgrep."""
-    pids, alive = [], {}
+    """Root pids, alive flags for tmux/pgrep, and when the tmux session was created."""
+    pids, alive, created = [], {}, {}
     if job.get("tmux"):
-        found = sh("tmux", "list-panes", "-s", "-t", "=" + job["tmux"], "-F", "#{pane_pid}").split()
+        rows = [line.split() for line in sh("tmux", "list-panes", "-s", "-t", "=" + job["tmux"], "-F",
+                                            "#{pane_pid} #{session_created}").splitlines()]
+        found = [r[0] for r in rows if r]
         alive["tmux"] = bool(found)
         pids += found
+        stamps = [int(r[1]) for r in rows if len(r) > 1 and r[1].isdigit()]
+        if stamps:
+            created["tmux"] = max(stamps)
     if job.get("pgrep"):
         found = sh("pgrep", "-x", job["pgrep"]).split()
         alive["pgrep"] = bool(found)
         pids += found
-    return [int(p) for p in pids if p.isdigit()], alive
+    return [int(p) for p in pids if p.isdigit()], alive, created
 
 
 def gpus():
@@ -190,7 +200,9 @@ def main(spec):
             except OSError:
                 r["new"] = []
         if job.get("tmux") or job.get("pgrep"):
-            pids, r["alive"] = roots(job)
+            pids, r["alive"], created = roots(job)
+            if created:
+                r["created"] = created
             if pids:
                 trees[i] = tree(pids, kids)
                 r["on_gpu"] = bool(trees[i] & gpu_pids) if pids_known else None

@@ -282,6 +282,126 @@ def test_check_reviews_the_watch_file():
     assert "no `progress`" in out and "no `count`" not in out and "pgrep" not in out, out
 
 
+
+def test_done_rearms_after_the_log_is_truncated_or_replaced():
+    log = TMP / "rearm.log"
+    log.write_text("start\n")
+    watch(log=log)
+    assert tick("run").startswith("NOTHING")
+    append_later("STAGEDONE first", log=log)
+    assert "job done: STAGEDONE first" in tick("run")
+    assert tick("run").startswith("NOTHING")  # an unchanged finished job is reported once
+    log.write_text("again\n")  # restarted: truncated and rewritten
+    append_later("STAGEDONE second", delay=2, log=log)
+    out = tick("run")
+    assert "job done: STAGEDONE second" in out, out
+    new = TMP / "rearm.new"
+    new.write_text("a new file at the same path, longer than the old one\n" * 3)
+    new.replace(log)
+    append_later("STAGEDONE third", delay=2, log=log)
+    out = tick("run")
+    assert "job done: STAGEDONE third" in out and "second" not in out, out
+
+
+def test_done_rearms_when_the_tmux_session_is_recreated():
+    w = {"name": "j", "log": "/x", "done": "END", "tmux": "j", "stall_min": 0}
+    st = {}
+    ev = evaluator(st, 0)
+    ev.job(w, {"done": ["END 1"], "created": {"tmux": 500}, "alive": {"tmux": True}}, None)
+    assert ev.events == ["j done: END 1"], ev.events
+    for minute in range(2, 60, 2):  # finished, session left open or closed: reported once
+        ev = evaluator(st, minute)
+        ev.job(w, {"created": {"tmux": 500}, "alive": {"tmux": minute < 30}} if minute < 30
+               else {"alive": {"tmux": False}}, None)
+        assert not ev.events and ev.status["j"].startswith("done"), (minute, ev.events, ev.status)
+    t_new = 1_000_000 + 61 * 60  # recreated under the same name
+    ev = evaluator(st, 62)
+    ev.job(w, {"created": {"tmux": t_new}, "alive": {"tmux": True}}, None)
+    assert not ev.events and "re-armed: tmux j recreated" in ev.status["j"], (ev.events, ev.status)
+    ev = evaluator(st, 64)
+    ev.job(w, {"created": {"tmux": t_new}, "alive": {"tmux": False}}, None)
+    assert ev.events == ["j: tmux j gone"], ev.events  # running again: its alarms are back
+    ev = evaluator(st, 66)
+    ev.job(w, {"done": ["END 2"], "created": {"tmux": t_new}, "alive": {"tmux": True}}, None)
+    assert ev.events == ["j done: END 2"], ev.events
+
+
+def test_remote_reads_the_tmux_session_creation_time():
+    from claude_tick import remote
+    bin_dir = TMP / "fakebin"
+    bin_dir.mkdir()
+    (bin_dir / "tmux").write_text("#!/bin/sh\necho \"$$ 1765000000\"\n")
+    (bin_dir / "tmux").chmod(0o755)
+    path = os.environ["PATH"]
+    os.environ["PATH"] = f"{bin_dir}:{path}"
+    try:
+        pids, alive, created = remote.roots({"tmux": "j"})
+    finally:
+        os.environ["PATH"] = path
+    assert alive == {"tmux": True} and created == {"tmux": 1765000000} and pids, (pids, created)
+
+
+def test_check_warns_when_a_done_job_writes_again():
+    log = TMP / "stale.log"
+    log.write_text("start\n")
+    watch(log=log)
+    tick("run")
+    append_later("STAGEDONE", log=log)
+    assert "job done" in tick("run")
+    assert "marked done" not in tick("check")
+    time.sleep(1.1)
+    log.write_text(log.read_text() + "trailing line\n")
+    out = tick("check")
+    assert "warning: marked done at" in out and "log written" in out, out
+
+
+def tick_as(session, *args, home=None):
+    env = {**ENV, "CLAUDE_CODE_SESSION_ID": session, **({"HOME": str(home)} if home else {})}
+    return subprocess.run([sys.executable, str(ROOT / "bin" / "tick"), *args], env=env,
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_run_stops_at_once_with_nothing_to_watch():
+    p = tick_as("no-watch-file", "run")
+    assert p.returncode == 2 and p.stdout.startswith("STOPPED") and "no watch file" in p.stdout \
+        and "tick init" in p.stdout, (p.returncode, p.stdout)
+    assert "no watch file" in tick_as("no-watch-file", "last").stdout
+    empty = TMP / "state" / "empty-watch" / "watch.toml"
+    empty.parent.mkdir(parents=True)
+    empty.write_text("[settings]\npoll_s = 1\n")
+    t = time.time()
+    p = tick_as("empty-watch", "run")
+    assert p.returncode == 2 and "no [[watch]], [[gpu]] or pending [[due]]" in p.stdout, p.stdout
+    assert time.time() - t < 5
+
+
+def test_a_continued_session_is_offered_the_earlier_watch_file():
+    home, state = TMP / "home", TMP / "state"
+    for project, session in (("proj-a", "old-a"), ("proj-a", "new-a"), ("proj-b", "newer-b"),
+                             ("proj-a", "stale-a")):
+        (home / ".claude" / "projects" / project).mkdir(parents=True, exist_ok=True)
+        (home / ".claude" / "projects" / project / f"{session}.jsonl").write_text("")
+    for session, age_h in (("old-a", 3), ("newer-b", 1), ("stale-a", 72)):
+        (state / session).mkdir(parents=True)
+        w = state / session / "watch.toml"
+        w.write_text(f'[[watch]]\nname = "{session}"\nlog = "{LOG}"\n')
+        (state / session / "state.json").write_text('{"fired": {"x": 1}}')
+        os.utime(w, (time.time() - age_h * 3600,) * 2)
+    p = tick_as("new-a", "run", home=home)
+    assert p.returncode == 2 and "`tick adopt old-a`" in p.stdout and "newer-b" not in p.stdout, p.stdout
+    p = tick_as("new-a", "check", home=home)
+    assert p.returncode != 0 and "`tick adopt old-a`" in p.stderr, p.stderr
+    p = tick_as("new-a", "init", home=home)
+    assert p.returncode == 0 and "`tick adopt old-a`" in p.stderr, p.stderr
+    p = tick_as("new-a", "adopt", home=home)  # over the untouched template
+    assert p.returncode == 0 and "old-a" in p.stdout, p.stderr
+    assert (state / "new-a" / "watch.toml").read_text() == (state / "old-a" / "watch.toml").read_text()
+    assert (state / "new-a" / "state.json").read_text() == '{"fired": {"x": 1}}'
+    p = tick_as("new-a", "adopt", "newer-b", home=home)  # never over an edited watch file
+    assert p.returncode != 0 and "exists" in p.stderr, p.stderr
+    p = tick_as("other-a", "adopt", "stale-a", home=home)  # an explicit id: any age
+    assert p.returncode == 0, p.stderr
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

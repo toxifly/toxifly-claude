@@ -24,6 +24,8 @@ name = "train"
 log = "/path/to/logs/*.log"         # file or glob, read incrementally: only new lines match.
 #                                   #   Cover every stage's file; new files are read in full.
 done = "STAGEDONE"                  # regex: finished (expected end, not an alarm)
+#                                   #   Reported once; re-armed when the log is truncated or
+#                                   #   replaced or the tmux session recreated (a restart)
 fail = "STAGEFAILED"                # regex: failure. Use this project's own failure marker.
 # errors = "..."                    # regex: error lines (default: tracebacks, OOM, CUDA errors,
 #                                   #   segfaults, panics, FATAL); "" turns it off

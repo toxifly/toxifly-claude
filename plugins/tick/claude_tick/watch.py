@@ -77,6 +77,7 @@ class Evaluator:
         self.cfg, self.st, self.s = cfg, state, cfg["settings"]
         self.now = now or time.time()
         self.events, self.soft, self.status = [], [], {}
+        self.rearmed, self.stale = {}, {}
         state.setdefault("jobs", {})
         state.setdefault("hosts", {})
         state.setdefault("fired", {})
@@ -108,11 +109,16 @@ class Evaluator:
         """Evaluate one job; returns its CPU use in cores (None when unknown)."""
         name = w["name"]
         js = self.st["jobs"].setdefault(wid(w), {})
+        self._rearm(w, r, js)
         self._lines(w, r, js)
         if "files" in r:
             self.latch(f"missing:{name}", f"{name}: no log matches {w.get('log')}", "missing" in r)
             js["offs"] = r["files"]
+        if "paths" in r:
+            js["paths"] = r["paths"]
         finished = js.get("done", False)
+        if finished:
+            self._stale(w, r, js)
         for kind, up in r.get("alive", {}).items():
             self.latch(f"{kind}:{name}", f"{name}: {kind} {w[kind]} gone", not up and not finished)
         cores = r.get("cores")
@@ -140,8 +146,43 @@ class Evaluator:
             self.soft.append(f"{name} new: {' '.join(r['new'][:6])}")
         prog = js.get("prog")
         self.status[name] = " ".join(filter(None, [
-            "done" if finished else "ok", load, pace_text(js), prog[0][-40:].strip() if prog else ""]))
+            "done" if finished else "ok", load,
+            f"(re-armed: {self.rearmed[name]})" if name in self.rearmed else "",
+            pace_text(js), prog[0][-40:].strip() if prog else ""]))
         return cores
+
+    def _rearm(self, w, r, js):
+        """A finished job that is evidently running again is watched again, so its next done
+        line is reported: a log file shrank below the read offset or a new file took its path,
+        or the tmux session is not the one seen when done was recorded."""
+        if not js.get("done"):
+            return
+        js.setdefault("done_at", self.now)  # done recorded by an older version
+        created = r.get("created", {}).get("tmux")
+        if "done_tmux" not in js:
+            js["done_tmux"] = created
+        old = js.get("paths", {})
+        why = [f"{p} truncated" for p in r.get("truncated", [])[:1]]
+        why += [f"{p} replaced" for p, fid in r.get("paths", {}).items()
+                if p in old and old[p] != fid][:1]
+        seen = js["done_tmux"]
+        if created and created != seen and (seen or created > js["done_at"]):
+            why.append(f"tmux {w['tmux']} recreated")
+        if why:
+            for k in ("done", "done_at", "done_tmux"):
+                js.pop(k, None)
+            self.rearmed[w["name"]] = ", ".join(why)
+
+    def _stale(self, w, r, js):
+        """Signs that a job marked done runs again, for `tick check` (a missed re-arm)."""
+        created, at = r.get("created", {}).get("tmux"), js.get("done_at", self.now)
+        signs = []
+        if created and created > at:
+            signs.append(f"tmux {w['tmux']} created {hhmm(created)}")
+        if r.get("mtime", 0) > at:
+            signs.append(f"log written {hhmm(r['mtime'])}")
+        if signs:
+            self.stale[w["name"]] = f"marked done at {hhmm(at)}, but {' and '.join(signs)}"
 
     def _lines(self, w, r, js):
         name = w["name"]
@@ -149,7 +190,7 @@ class Evaluator:
         for line in r.get("fail", []):
             self.events.append(f"{name} FAIL: {line[:160]}")
         if r.get("done") and not js.get("done"):
-            js["done"] = True
+            js.update(done=True, done_at=self.now, done_tmux=r.get("created", {}).get("tmux"))
             self.events.append(f"{name} done: {r['done'][0][:160]}")
         if r.get("nerrors"):
             more = f" (+{r['nerrors'] - 1} more)" if r["nerrors"] > 1 else ""

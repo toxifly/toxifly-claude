@@ -10,7 +10,7 @@ description: Wait on long-running work (training, evaluations, builds, other mac
 - `NOTHING …`: the keep-warm timer ran out and nothing happened.
 - `DUE …`: the line names what needs you: a `done`/`fail`/error line, a process gone, a hang (silent log, or no `progress` line, past a limit learned from the job's rhythm), a job or GPU idle, an `eta` missed or one the measured pace can't meet, a `[[due]]` time, inbox files, or a host unreachable.
 
-Each condition is reported once and re-arms when it clears (`tick check` lists the active ones). The tick also picks its sleep: it wakes every 54 minutes to keep the prompt cache warm while the next expected event is near, and sleeps through idle compaction when it is far.
+Each condition is reported once and re-arms when it clears (`tick check` lists the active ones). A `done` job stays quiet until it is evidently running again: its log truncated or replaced, or its tmux session recreated; then its next `done` line is reported again (`tick check` warns when a done job's log or session changes without that). The tick also picks its sleep: it wakes every 54 minutes to keep the prompt cache warm while the next expected event is near, and sleeps through idle compaction when it is far.
 
 ## Setup
 
@@ -22,7 +22,9 @@ Run each long job in its own tmux session named after it, not in another Claude 
    - `count`: the done/total line, from which the tick measures the pace and projects the finish (`count_total` if the job stops before the printed total).
    - `tmux` or `pgrep`, and an `eta` (below).
 2. `tick check` probes once without consuming events and warns about every weak spot. Fix each warning, or add it to the job's `skip_checks` with a comment saying why.
-3. Start `tick run` with the Bash tool, `run_in_background: true`.
+3. Start `tick run` with the Bash tool, `run_in_background: true`. With no watch file or nothing in it, it stops at once with a `STOPPED` line.
+
+The watch file belongs to the session id. A continued conversation gets a new id: `tick run`, `check` and `init` then name the earlier session's watch file (same project, changed within 48 h), and `tick adopt [<id>]` copies it and its state here.
 
 ## ETAs
 
@@ -33,6 +35,7 @@ An `eta` sets how long you sleep and when a job is late, so it comes from measur
 In one message, run `tick last` in the foreground and `tick run` in the background.
 
 - **`NOTHING`**: reply with that line verbatim; read and run nothing else.
+- **`STOPPED`**: there was nothing to watch; adopt or fill the watch file as the line says, or leave the tick off and say so.
 - **`DUE`**: check what it names (`tick check`, the logs, the run's own status tools), act within the authority the user gave you, update the watch file (next stage's `done` and `eta`, finished jobs removed), and report in plain words.
   - Hang or error lines: read the log tail and process state (`py-spy dump`, `top -p`) first, then decide whether the job needs stopping, restarting or changing, or the watch needs tuning for a phase that is legitimately slow, silent or CPU-only. Never just silence the alarm.
   - Late projection: re-measure, update the `eta`, and tell the user what the new time changes.
