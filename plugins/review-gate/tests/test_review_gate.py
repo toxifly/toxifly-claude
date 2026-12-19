@@ -237,6 +237,28 @@ def test_a_command_that_commits_and_then_pushes_counts_what_it_commits():
     assert hook(w, "git add -A && git commit -qm s && git push") is None  # under the threshold
 
 
+def test_a_push_after_a_command_that_moves_the_branch_is_refused():
+    """A merge, pull, … before the push moves HEAD after the hook has read it."""
+    w = repo("movers")
+    (w / "a.py").write_text("x\n")  # a path, for the path forms of reset and checkout
+    for sub in ("merge feature", "cherry-pick abc", "am x.patch", "rebase main", "reset --hard x",
+                "checkout other", "switch other", "pull", "revert HEAD", "update-ref r x",
+                "branch -f main x", "checkout -b new origin/x"):
+        for command in (f"git {sub} && git push", f"cd {w} && git {sub}; git -C . push origin HEAD",
+                        f"bash -c 'git {sub} && git push'", f"git -c a=b {sub} && git push",
+                        f"(git {sub}) && git push"):
+            out = hook(w, command)
+            reason = out and out["hookSpecificOutput"]["permissionDecisionReason"]
+            assert reason and f"`git {sub.split()[0]}`" in reason and "of its own" in reason, command
+    for command in ("git push", "git status && git log -1 && git diff && git fetch && git push",
+                    "git push && git checkout main", "git -C /tmp merge x && git push",
+                    "REVIEW_GATE=skip git pull && REVIEW_GATE=skip git push",
+                    "(cd /tmp && git merge x) && git push", "git checkout -- a.py && git push",
+                    "git reset -q a.py && git push", "git reset && git push",
+                    "git checkout HEAD~1 -- a.py && git push", "git checkout -b new && git push",
+                    "git switch -c new && git push -u origin new", "git branch -a && git push"):
+        assert hook(w, command) is None, command
+
 def test_the_first_commit_of_a_new_repo_is_counted_when_the_same_command_pushes_it():
     w = TMP / "unborn"
     subprocess.run(["git", "init", "-q", str(w)], check=True)
