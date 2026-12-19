@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -104,9 +105,14 @@ SANDBOX_HINT = ("under a Codex sandbox, `tick` needs an exec-policy rule that ru
 def preflight():
     """Why `codex queue` can't work from here (it writes Codex's state database), or None."""
     home = codex_home()
-    bad = [p for p in [home, *home.glob("state_*.sqlite")] if p.exists() and not os.access(p, os.W_OK)]
-    if bad:
-        return f"{bad[0]} is not writable, so `codex queue` would fail; {SANDBOX_HINT}"
+    try:  # really write: access(W_OK) doesn't see Landlock, which Codex's sandbox uses
+        fd, probe = tempfile.mkstemp(prefix=".tick-probe-", dir=home)
+        os.close(fd)
+        os.unlink(probe)
+        for db in home.glob("state_*.sqlite"):
+            os.close(os.open(db, os.O_RDWR))
+    except OSError as e:
+        return f"can't write Codex's state ({e}), so `codex queue` would fail; {SANDBOX_HINT}"
     return None
 
 

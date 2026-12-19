@@ -28,7 +28,7 @@ RUNNING_ONLY = ("stalled", "idle", "noprogress", "overdue", "late")
 MIN_PACE_S = 2400
 LATE_MARGIN = 0.15
 TRAILING_S = 300  # log lines this soon after the done line are part of the finish
-DONE_KEYS = ("done", "done_at", "done_host", "done_tmux", "done_mtime", "done_line")
+DONE_KEYS = ("done", "done_at", "done_host", "done_tmux", "done_mtime", "done_line", "failed")
 
 
 def parse_time(s):
@@ -192,6 +192,7 @@ class Evaluator:
         self.latch(f"badpattern:{name}", f"{name}: bad pattern ({r.get('bad')})", "bad" in r)
         for line in r.get("fail", []):
             self.events.append(f"{name} FAIL: {line[:160]}")
+            js["failed"] = line[:160]
         if r.get("done") and not js.get("done"):
             js.update(done=True, done_at=self.now, done_host=r.get("now", self.now),
                       done_tmux=r.get("tmux_created"), done_mtime=r.get("mtime"),

@@ -609,16 +609,18 @@ def test_codex_run_detaches_queues_nothing_and_goes_on_then_ends_on_due():
     assert codex_tick("cx-run", "last").stdout.startswith("DUE")
 
 
-def test_codex_tick_ends_when_the_session_takes_no_turn():
+def test_codex_queues_no_second_nothing_while_the_first_is_unanswered():
     LOG.write_text("")
     codex_watch("cx-closed")
     rollout("cx-closed")
     assert codex_tick("cx-closed", "run").returncode == 0
+    time.sleep(7)  # three keep-warm intervals, the session silent (closed, or one long command)
+    msgs = queued("cx-closed", 1)
+    assert len(msgs) == 1 and msgs[0].startswith("tick: NOTHING"), msgs
+    assert cli.running_pid(TMP / "state" / "cx-closed")  # still watching
+    append_later("STAGEDONE 3", delay=0.1)
     msgs = queued("cx-closed", 2)
-    assert msgs[0].startswith("tick: NOTHING") and msgs[1].startswith("tick: STOPPED") \
-        and "took no turn" in msgs[1], msgs
-    assert gone("cx-closed")
-    assert codex_tick("cx-closed", "run", "--foreground").stdout.startswith("NOTHING")
+    assert msgs[1].startswith("tick: DUE") and gone("cx-closed"), msgs
 
 
 def test_codex_skips_keep_warm_while_the_session_works_and_reports_a_crash():
@@ -634,11 +636,14 @@ def test_codex_skips_keep_warm_while_the_session_works_and_reports_a_crash():
         os.utime(path, (time.time() + 120,) * 2)  # written well after the queued line
         time.sleep(0.5)
     assert len(queued("cx-busy", 1)) == 1, queued("cx-busy", 1)  # no NOTHING piled up
+    os.utime(path, (time.time() - 600,) * 2)
+    msgs = queued("cx-busy", 2)  # then idle: the next NOTHING is queued, the tick goes on
+    assert msgs[1].startswith("tick: NOTHING") and cli.running_pid(TMP / "state" / "cx-busy"), msgs
     st = TMP / "state" / "cx-busy" / "state.json"  # saving the state now fails: a crash
     st.unlink()
     st.mkdir()
-    msgs = queued("cx-busy", 2)
-    assert gone("cx-busy") and msgs[1].startswith("tick: DUE") and "crashed" in msgs[1], msgs
+    msgs = queued("cx-busy", 3)
+    assert gone("cx-busy") and msgs[2].startswith("tick: DUE") and "crashed" in msgs[2], msgs
 
 
 def test_codex_run_fails_loudly_when_it_could_not_work():
@@ -659,7 +664,7 @@ def test_codex_run_fails_loudly_when_it_could_not_work():
     (ro / "state_5.sqlite").chmod(0o444)
     codex_watch("cx-ro")
     p = codex_tick("cx-ro", "run", env={"CODEX_HOME": str(ro)})
-    assert p.returncode == 1 and "not writable" in p.stderr and "prefix_rule" in p.stderr, p.stderr
+    assert p.returncode == 1 and "can't write Codex's state" in p.stderr and "prefix_rule" in p.stderr, p.stderr
 
 
 def test_a_failed_queue_ends_with_a_due_line_and_the_guard_then_speaks():
@@ -759,6 +764,10 @@ def test_stop_guard_refuses_once_while_watches_are_pending_and_no_tick_runs():
     st["latched"] = ["tmux:job"]  # its process is gone: it can't finish any more
     (sd / "state.json").write_text(json.dumps(st))
     assert stop_hook("guard") is None
+    st["latched"], st["jobs"][job]["failed"] = [], "STAGEFAILED"  # it reported a failure
+    (sd / "state.json").write_text(json.dumps(st))
+    assert stop_hook("guard") is None
+    del st["jobs"][job]["failed"]
     st["latched"], st["jobs"][job]["done"] = [], ["STAGEDONE"]
     (sd / "state.json").write_text(json.dumps(st))
     assert stop_hook("guard") is None  # everything finished: the turn may end

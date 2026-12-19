@@ -88,10 +88,10 @@ GUARD_H = 24
 
 
 def pending(cfg, st):
-    """Names of what is still to come: watches neither done nor with their process gone,
+    """Names of what is still to come: watches not done, not failed and not with their process gone,
     and unfired [[due]]s. A [[gpu]] rule alone never ends, so it doesn't count."""
     jobs, latched = st.get("jobs", {}), set(st.get("latched", []))
-    ended = lambda w: jobs.get(wid(w), {}).get("done") or any(
+    ended = lambda w: jobs.get(wid(w), {}).get("done") or jobs.get(wid(w), {}).get("failed") or any(
         f"{k}:{w['name']}" in latched for k in ("tmux", "pgrep"))
     return ([w["name"] for w in cfg.get("watch", []) if not ended(w)]
             + unfired_dues(cfg, st))
@@ -272,8 +272,7 @@ def cmd_run(sd, session, foreground=False):
 def cmd_run_codex(sd, session):
     """Codex can't wake on a background command's exit: detach, and queue each line into the
     session. After a NOTHING the tick goes on by itself, so a keep-warm wake costs one short
-    reply; after a DUE or STOPPED it ends and the session restarts it. When the session took
-    no turn since the last queued line (closed), it queues a STOPPED line and ends."""
+    reply; after a DUE or STOPPED it ends and the session restarts it."""
     if not watched(load_cfg(sd), load_state(sd)):
         stopped(sd, NOTHING_TO_WATCH.format(sd / "watch.toml"))
     transcript = agent.transcript_path(session, agent.CODEX)
@@ -291,28 +290,27 @@ def cmd_run_codex(sd, session):
 
 
 def codex_loop(sd, session, transcript):
-    """The detached tick: queue each line; go on after a NOTHING. A NOTHING is skipped while
-    the session works (rollout written in the last 5 minutes, and not only in answer to the
-    last line: the cache is warm, and the line would only wait for the turn's end), and ends the tick when the session took no turn
-    since the last queued line (a closed thread's rollout doesn't grow when a message is
-    queued into it; measured). A crash ends it with a DUE line."""
-    mark, queued = None, 0
+    """The detached tick: queue each line; go on after a NOTHING, end after anything else
+    (a crash ends it with a DUE line). A NOTHING is not queued while the last one is still
+    unanswered (the rollout hasn't grown: the thread is closed, or one long command runs;
+    queueing into a closed thread doesn't grow its rollout, measured), nor while the
+    session works on its own (rollout written in the last 5 minutes, not just in answer to
+    the last line): the cache is warm then, and the line would only wait for the turn."""
+    unanswered, queued_at = None, time.time()  # writes before the start are not "working"
     try:
         while True:
             line = run_once(sd, session)
-            if line.startswith("NOTHING") and mark is not None:
+            if line.startswith("NOTHING"):
                 transcript = agent.transcript_path(session, agent.CODEX) or transcript
-                size = agent.size(transcript)
-                written = agent.mtime(transcript)
-                if (size is not None and size > mark and time.time() - written < BUSY_S
-                        and written - queued > BUSY_S / 5):  # not just its answer to our line
-                    mark = size
+                size, written = agent.size(transcript) or 0, agent.mtime(transcript)
+                if unanswered is not None and size <= unanswered:
                     continue
-                if size is None or size <= mark:
-                    line = finish(sd, f"STOPPED {hhmm(time.time())} | the session took no turn since "
-                                      f"the last queued line (closed?); the tick ended")
+                unanswered = None
+                if time.time() - written < BUSY_S and written - queued_at > BUSY_S / 5:
+                    continue
+                unanswered = size
             print(line, flush=True)
-            mark, queued = agent.size(transcript) or 0, time.time()
+            queued_at = time.time()
             err = agent.queue(session, line)
             if err:  # nothing can wake the session now; the stop guard tells it next turn
                 finish(sd, f"DUE {hhmm(time.time())} | the tick ended: could not queue "
@@ -474,8 +472,11 @@ def main(argv=None):
         print(watch)
     elif a.command == "off":
         pid = running_pid(sd)
-        if pid:
+        if pid:  # wait for it, so its last line can't land after ours
             os.kill(pid, signal.SIGTERM)
+            end = time.time() + 10
+            while running_pid(sd) == pid and time.time() < end:
+                time.sleep(0.1)
         print(finish(sd, f"STOPPED {hhmm(time.time())} | turned off by the session"))
     elif a.command == "last":
         print((sd / "last").read_text().strip() if (sd / "last").exists() else "no run yet")
