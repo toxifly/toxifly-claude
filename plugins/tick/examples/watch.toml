@@ -3,7 +3,8 @@
 
 # [settings]              # all optional; defaults shown
 # poll_s = 120            # seconds between probes (shell only, no tokens)
-# keep_warm_s = 3240      # quiet wake interval when keeping the 1-hour cache warm
+# keep_warm_s = 3240      # quiet wake interval when keeping the cache warm (Codex: 1500)
+# quiet_wake_tokens = 7000 # cost of one quiet wake, base-input-token units (Codex: 1000)
 # max_sleep_h = 24        # longest sleep when nothing is expected
 # settle_s = 300          # batch new inbox files for this long before waking
 # overdue_grace_min = 30  # an eta this late without `done` wakes the session

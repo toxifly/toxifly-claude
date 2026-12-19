@@ -1,0 +1,7 @@
+{
+  "description": "Stop guard: refuse the end of a turn while the watch file has pending entries and no tick runs for the session (Claude Code and Codex)",
+  "hooks": {
+    "Stop": [{"hooks": [{"type": "command", "timeout": 10,
+      "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/tick\" hook"}]}]
+  }
+}
