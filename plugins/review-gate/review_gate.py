@@ -154,17 +154,19 @@ def plan(repo, committed=()):
     pending = repo in committed
     upstream = git(repo, "rev-parse", "--abbrev-ref", "@{upstream}", check=False)
     others = ([f"--exclude={upstream}"] if upstream else []) + ["--exclude=*/HEAD", "--remotes"]
+    born = is_commit(repo, "HEAD")  # a new repo's first commit may come in this command
     reviewed = git(repo, "log", "--format=%H", f"--grep=^{TRAILER}$", "HEAD", "--not",
-                   *others).split()
+                   *others).split() if born else []
     revs = ["HEAD", "--not", *reviewed, *others] if reviewed else \
         ["HEAD", "--not", "--exclude=*/HEAD", "--remotes"]
-    commits, lines, _ = changes(repo, revs)
-    rng = review_range(repo, commits)
+    commits, lines, _ = changes(repo, revs) if born else ([], {}, {})
+    rng = review_range(repo, commits) if born else f"{empty_tree(repo)}..HEAD"
     if pending:
         for path, n in uncommitted(repo).items():
             lines[path] = lines.get(path, 0) + n
         commits = [["(uncommitted)"]] + commits
-        rng = rng if len(commits) > 1 else f"{git(repo, 'rev-parse', '--short=12', 'HEAD')}..HEAD"
+        if born and len(commits) == 1:
+            rng = f"{git(repo, 'rev-parse', '--short=12', 'HEAD')}..HEAD"
     cfg, warning = config(repo)
     code = code_lines(repo, lines, cfg)
     return {"commits": commits, "code": code, "lines": sum(code.values()),

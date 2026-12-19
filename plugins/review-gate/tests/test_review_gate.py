@@ -237,6 +237,15 @@ def test_a_command_that_commits_and_then_pushes_counts_what_it_commits():
     assert hook(w, "git add -A && git commit -qm s && git push") is None  # under the threshold
 
 
+def test_the_first_commit_of_a_new_repo_is_counted_when_the_same_command_pushes_it():
+    w = TMP / "unborn"
+    subprocess.run(["git", "init", "-q", str(w)], check=True)
+    (w / "app.py").write_text(code(40))
+    reason = hook(w, "git add -A && git commit -qm init && git push")
+    assert "40 changed code lines" in reason["hookSpecificOutput"]["permissionDecisionReason"]
+    assert hook(w, "git push") is None  # nothing committed, nothing to carry
+
+
 # Codex: the input as Codex CLI 0.178 sends it (tool_use_id "exec-…", plus turn_id and model)
 CODEX = {"session_id": "s", "turn_id": "t", "model": "m", "permission_mode": "default",
          "tool_name": "Bash"}
