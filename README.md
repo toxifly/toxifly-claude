@@ -46,7 +46,8 @@ pass; small changes to sensitive files (deploy, CI, auth, hooks, …) pass with 
 commit-message trailer `Review-gate: reviewed`, so it travels with the branch. Per-repo
 tuning goes in `.review-gate.toml` (see the docstring of `review_gate.py`). It reads the
 command Claude runs (through `cd`, wrappers, `bash -c` and heredocs) but not script files,
-so a push from inside `./ship.sh` passes unchecked.
+so a push from inside `./ship.sh` passes unchecked. A command that commits and then pushes (`git commit … && git push`)
+is checked with its uncommitted changes counted, since the hook runs before the commit exists.
 
 ### Codex CLI
 

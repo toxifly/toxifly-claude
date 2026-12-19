@@ -129,9 +129,11 @@ def marked_by_attributes(repo, paths):
     return {out[i] for i in range(0, len(out) - 2, 3) if out[i + 2] in ("set", "true")}
 
 
-def plan(repo):
+def plan(repo, pending=False):
     """Commits and per-file changed lines (summed over commits) the next push would carry
-    unreviewed."""
+    unreviewed. With `pending`, the push comes after a `git commit` in the same command, so
+    the uncommitted changes (tracked and untracked) count too: at hook time they aren't
+    committed yet."""
     repo = git(repo, "rev-parse", "--show-toplevel")
     upstream = git(repo, "rev-parse", "--abbrev-ref", "@{upstream}", check=False)
     others = ([f"--exclude={upstream}"] if upstream else []) + ["--exclude=*/HEAD", "--remotes"]
@@ -140,15 +142,37 @@ def plan(repo):
     revs = ["HEAD", "--not", *reviewed, *others] if reviewed else \
         ["HEAD", "--not", "--exclude=*/HEAD", "--remotes"]
     commits, lines, _ = changes(repo, revs)
+    rng = review_range(repo, commits)
+    if pending:
+        for path, n in uncommitted(repo).items():
+            lines[path] = lines.get(path, 0) + n
+        commits = [["(uncommitted)"]] + commits
+        rng = rng if len(commits) > 1 else f"{git(repo, 'rev-parse', '--short=12', 'HEAD')}..HEAD"
     cfg, warning = config(repo)
     code = {p: n for p, n in lines.items() if n and not matches(p, cfg["skip"])}
     for p in marked_by_attributes(repo, list(code)) if code else ():
         del code[p]
     return {"commits": commits, "code": code, "lines": sum(code.values()),
             "sensitive": sorted(p for p in code if matches(p, cfg["sensitive"])),
-            "min_lines": cfg["min_lines"], "range": review_range(repo, commits),
+            "min_lines": cfg["min_lines"], "range": rng, "pending": pending,
             "since": "the last review" if reviewed else "what is already pushed",
             "warning": warning}
+
+
+def uncommitted(repo):
+    """{path: changed lines} of tracked changes against HEAD and of untracked files."""
+    base = "HEAD" if git(repo, "rev-parse", "-q", "--verify", "HEAD", check=False) else \
+        git(repo, "hash-object", "-t", "tree", "/dev/null")
+    lines = {}
+    for entry in git(repo, "diff", "--numstat", "--no-renames", base).splitlines():
+        added, deleted, path = entry.split("\t", 2)
+        lines[path] = sum(int(n) for n in (added, deleted) if n.isdigit())
+    for path in filter(None, git(repo, "ls-files", "-z", "--others", "--exclude-standard")
+                         .split("\0")):
+        with contextlib.suppress(OSError):
+            with open(Path(repo) / path, "rb") as f:
+                lines[path] = f.read(4 << 20).count(b"\n")
+    return lines
 
 
 def changes(repo, revs):
@@ -200,6 +224,9 @@ def decide(p, bypass=False, tool="claude"):
                         f"A review can still be asked for if the change is risky.")
     steps = codex_steps(p["range"]) if tool == "codex" else \
         "Run the review-gate skill, then push again."
+    if p.get("pending"):
+        steps = ("This command commits before it pushes, so its uncommitted changes count: "
+                 "commit them in a command of their own first. " + steps)
     return "review", (f"review-gate: this push carries {n} changed code lines in {k} commits "
                       f"since {p['since']} ({p['range']}), unreviewed. {steps} If the user asked "
                       f"to push without review, prefix the push command with {BYPASS}.")
@@ -246,11 +273,12 @@ def codex_steps(rng):
             f"the user what the review changed.")
 
 
-def pushes(command, cwd, shell_vars=None):
+def pushes(command, cwd, shell_vars=None, committed=None):
     """(directory, bypass) for each `git push` in a shell command, following `cd`, `git -C`,
     wrappers (`sudo`, `timeout`, …), variables, and scripts passed by `bash -c` or heredoc.
     Quoted text is data: `echo "git push"` is not a push. A directory that can't be resolved
-    (`cd $(…)`) leaves the current one; a `cd` inside `( … )` ends with it."""
+    (`cd $(…)`) leaves the current one; a `cd` inside `( … )` ends with it. The directory of
+    each `git commit` goes into `committed`, if given."""
     lex = shlex.shlex(inline_heredocs(command.replace("\\\n", " ")), posix=True,
                       punctuation_chars="();<>|&\n")
     lex.whitespace, lex.whitespace_split = " \t\r", True
@@ -278,13 +306,16 @@ def pushes(command, cwd, shell_vars=None):
         elif cmd in SHELLS:
             i = next((i for i, a in enumerate(args[:-1]) if SHELL_SCRIPT_OPT.fullmatch(a)), None)
             if i is not None:
-                found += pushes(args[i + 1], where, svars | dict(a.split("=", 1) for a in assigned))
+                found += pushes(args[i + 1], where, svars | dict(a.split("=", 1) for a in assigned),
+                                committed)
         elif cmd == "git":
             repo, i = where, 0
             while i < len(args) and args[i].startswith("-"):
                 if args[i] == "-C" and i + 1 < len(args):
                     repo = moved(args[i + 1])
                 i += 2 if args[i] in GIT_ARG_OPTS else 1
+            if args[i:i + 1] == ["commit"] and committed is not None:
+                committed.add(repo)
             if args[i:i + 1] == ["push"]:
                 found.append((repo, BYPASS in assigned or svars.get("REVIEW_GATE") == "skip"))
         for ch in tok:
@@ -385,13 +416,15 @@ def check(data, tool="claude"):
     """(deny reason or None, notes) for the pushes in a Bash command."""
     try:
         command = data.get("tool_input", {}).get("command", "")
-        found = pushes(command, data.get("cwd") or os.getcwd()) if "push" in command else []
+        committed = set()
+        found = pushes(command, data.get("cwd") or os.getcwd(), committed=committed) \
+            if "push" in command else []
     except Exception as e:
         return None, [f"review-gate failed, push not checked: {e!r}."]
-    notes = []
+    notes, committed = [], {git(r, "rev-parse", "--show-toplevel", check=False) for r in committed}
     for repo, bypass in dict.fromkeys(found):
         try:
-            p = plan(repo)
+            p = plan(repo, git(repo, "rev-parse", "--show-toplevel", check=False) in committed)
         except RuntimeError:
             continue  # not a repo
         except Exception as e:

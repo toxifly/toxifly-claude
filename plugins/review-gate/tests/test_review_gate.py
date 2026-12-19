@@ -222,6 +222,21 @@ def test_an_unusable_config_keeps_the_defaults_and_says_so():
     assert "unreadable" in context(w, "REVIEW_GATE=skip git push")
 
 
+def test_a_command_that_commits_and_then_pushes_counts_what_it_commits():
+    """The hook runs before the command, so the commit isn't made yet when the push is read."""
+    w = repo("commitpush")
+    (w / "app.py").write_text(code(40))  # untracked: `git add -A` will take it
+    for cwd, command in ((w, "git add -A && git commit -qm app && git push"),
+                         (TMP, f"cd {w} && git commit -qam app\ngit push -u origin HEAD"),
+                         (TMP, f"git -C {w} commit -m x && git -C {w}/. push")):
+        reason = hook(cwd, command)["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "commits before it pushes" in reason and "40 changed code lines" in reason, command
+    assert hook(w, "git push") is None  # a push alone carries no commits yet
+    (w / "app.py").write_text(code(5))
+    commit(w, "notes.md", "words\n" * 100)
+    assert hook(w, "git add -A && git commit -qm s && git push") is None  # under the threshold
+
+
 # Codex: the input as Codex CLI 0.178 sends it (tool_use_id "exec-…", plus turn_id and model)
 CODEX = {"session_id": "s", "turn_id": "t", "model": "m", "permission_mode": "default",
          "tool_name": "Bash"}
