@@ -7,6 +7,7 @@ leaves its session survives), and an idle session takes a new turn only from a m
 into it with `codex queue --thread <id> --message <text>` (a message queued during a turn
 waits for that turn to end). So in Codex, `tick run` detaches itself and queues its line.
 """
+import functools
 import glob
 import json
 import os
@@ -38,6 +39,7 @@ def nearest_agent(pid=None):
     return None
 
 
+@functools.cache
 def tool():
     """TICK_TOOL if set; else the nearest ancestor agent, when its variable is set; else
     CODEX_THREAD_ID (set in every command Codex runs) over CLAUDE_CODE_SESSION_ID."""
@@ -136,6 +138,13 @@ def size(path):
         return None
 
 
+def mtime(path):
+    try:
+        return os.path.getmtime(path) if path else 0
+    except OSError:
+        return 0
+
+
 def detach(log, ready):
     """Fork into a new session with stdio on `log`. In the detached child, calls ready()
     and returns None. In the parent, returns once the child is out of the caller's session
@@ -160,6 +169,8 @@ def detach(log, ready):
         os.dup2(null, 0)
         os.dup2(fd, 1)
         os.dup2(fd, 2)
+        os.close(fd)
+        os.close(null)
         os.write(w, b"ok")
     except BaseException as e:  # tell the parent, never fall back into its code
         os.write(w, f"{type(e).__name__}: {e}".encode())

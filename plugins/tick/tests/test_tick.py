@@ -621,6 +621,26 @@ def test_codex_tick_ends_when_the_session_takes_no_turn():
     assert codex_tick("cx-closed", "run", "--foreground").stdout.startswith("NOTHING")
 
 
+def test_codex_skips_keep_warm_while_the_session_works_and_reports_a_crash():
+    LOG.write_text("")
+    codex_watch("cx-busy")
+    path = rollout("cx-busy")
+    assert codex_tick("cx-busy", "run").returncode == 0
+    queued("cx-busy", 1)
+    stop = time.time() + 6  # the session works on: its rollout keeps growing, not in answer
+    while time.time() < stop:
+        with open(path, "a") as f:
+            f.write("{}\n")
+        os.utime(path, (time.time() + 120,) * 2)  # written well after the queued line
+        time.sleep(0.5)
+    assert len(queued("cx-busy", 1)) == 1, queued("cx-busy", 1)  # no NOTHING piled up
+    st = TMP / "state" / "cx-busy" / "state.json"  # saving the state now fails: a crash
+    st.unlink()
+    st.mkdir()
+    msgs = queued("cx-busy", 2)
+    assert gone("cx-busy") and msgs[1].startswith("tick: DUE") and "crashed" in msgs[1], msgs
+
+
 def test_codex_run_fails_loudly_when_it_could_not_work():
     p = codex_tick("cx-none", "run")
     assert p.returncode == 2 and p.stdout.startswith("STOPPED"), (p.returncode, p.stdout)

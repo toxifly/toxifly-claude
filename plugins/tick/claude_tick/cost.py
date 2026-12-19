@@ -107,13 +107,14 @@ def read_codex_session(session_id):
                 if '"token_count"' not in line and '"turn_context"' not in line:
                     continue
                 try:
-                    p = json.loads(line).get("payload") or {}
+                    rec = json.loads(line)
                 except ValueError:
                     continue
-                if p.get("type") == "token_count":
+                p = rec.get("payload") or {}
+                if rec.get("type") == "event_msg" and p.get("type") == "token_count":
                     last = (p.get("info") or {}).get("last_token_usage") or {}
                     context = last.get("input_tokens") or context
-                elif "model" in p:
+                elif rec.get("type") == "turn_context" and "model" in p:
                     model = p["model"]
     return Session(context=context, model=model, post_compact=DEFAULT_POST_COMPACT,
                    summary_out=DEFAULT_SUMMARY_OUT, tool=agent.CODEX)

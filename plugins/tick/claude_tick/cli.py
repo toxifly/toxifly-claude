@@ -21,6 +21,7 @@ import signal
 import sys
 import time
 import tomllib
+import traceback
 from collections import defaultdict
 from pathlib import Path
 
@@ -35,6 +36,7 @@ SIBLING_H = 48
 # input and ~50 output tokens at low effort, so 1k leaves room for reasoning.
 CODEX_KEEP_WARM_S = 1500
 CODEX_QUIET_WAKE = 1000
+BUSY_S = 300
 
 
 def state_root():
@@ -88,18 +90,21 @@ GUARD_H = 24
 def pending(cfg, st):
     """Names of what is still to come: watches neither done nor with their process gone,
     and unfired [[due]]s. A [[gpu]] rule alone never ends, so it doesn't count."""
-    fired, jobs, latched = st.get("fired", {}), st.get("jobs", {}), set(st.get("latched", []))
+    jobs, latched = st.get("jobs", {}), set(st.get("latched", []))
     ended = lambda w: jobs.get(wid(w), {}).get("done") or any(
         f"{k}:{w['name']}" in latched for k in ("tmux", "pgrep"))
     return ([w["name"] for w in cfg.get("watch", []) if not ended(w)]
-            + [d["what"] for d in cfg.get("due", []) if f"{d['at']}|{d['what']}" not in fired])
+            + unfired_dues(cfg, st))
+
+
+def unfired_dues(cfg, st):
+    fired = st.get("fired", {})
+    return [d["what"] for d in cfg.get("due", []) if f"{d['at']}|{d['what']}" not in fired]
 
 
 def watched(cfg, st):
     """True when the watch file has something to wait for."""
-    fired = st.get("fired", {})
-    return bool(cfg.get("watch") or cfg.get("gpu") or any(
-        f"{d['at']}|{d['what']}" not in fired for d in cfg.get("due", [])))
+    return bool(cfg.get("watch") or cfg.get("gpu") or unfired_dues(cfg, st))
 
 
 def cmd_adopt(sd, session, source):
@@ -251,6 +256,10 @@ def stopped(sd, msg):
     sys.exit(2)
 
 
+def nothing_line(sd, t):
+    return finish(sd, f"STOPPED {hhmm(t)} | {NOTHING_TO_WATCH.format(sd / 'watch.toml')}")
+
+
 def cmd_run(sd, session, foreground=False):
     if agent.tool() == agent.CODEX and not foreground:
         return cmd_run_codex(sd, session)
@@ -282,16 +291,28 @@ def cmd_run_codex(sd, session):
 
 
 def codex_loop(sd, session, transcript):
-    """The detached tick: queue each line; go on after a NOTHING the session answered."""
+    """The detached tick: queue each line; go on after a NOTHING. A NOTHING is skipped while
+    the session works (rollout written in the last 5 minutes, and not only in answer to the
+    last line: the cache is warm, and the line would only wait for the turn's end), and ends the tick when the session took no turn
+    since the last queued line (a closed thread's rollout doesn't grow when a message is
+    queued into it; measured). A crash ends it with a DUE line."""
+    mark, queued = None, 0
     try:
-        mark = None
         while True:
             line = run_once(sd, session)
-            if line.startswith("NOTHING") and mark is not None and agent.size(transcript) <= mark:
-                line = finish(sd, f"STOPPED {hhmm(time.time())} | the session took no turn since "
-                                  f"the last queued line (closed?); the tick ended")
+            if line.startswith("NOTHING") and mark is not None:
+                transcript = agent.transcript_path(session, agent.CODEX) or transcript
+                size = agent.size(transcript)
+                written = agent.mtime(transcript)
+                if (size is not None and size > mark and time.time() - written < BUSY_S
+                        and written - queued > BUSY_S / 5):  # not just its answer to our line
+                    mark = size
+                    continue
+                if size is None or size <= mark:
+                    line = finish(sd, f"STOPPED {hhmm(time.time())} | the session took no turn since "
+                                      f"the last queued line (closed?); the tick ended")
             print(line, flush=True)
-            mark = agent.size(transcript)
+            mark, queued = agent.size(transcript) or 0, time.time()
             err = agent.queue(session, line)
             if err:  # nothing can wake the session now; the stop guard tells it next turn
                 finish(sd, f"DUE {hhmm(time.time())} | the tick ended: could not queue "
@@ -299,6 +320,10 @@ def codex_loop(sd, session, transcript):
                 break
             if not line.startswith("NOTHING"):
                 break
+    except Exception as e:
+        traceback.print_exc()
+        agent.queue(session, finish(sd, f"DUE {hhmm(time.time())} | the detached tick crashed: "
+                                        f"{type(e).__name__}: {e}"), tries=1)
     finally:
         os._exit(0)
 
@@ -309,7 +334,7 @@ def run_once(sd, session):
     st, t0 = load_state(sd), time.time()
     cfg = load_cfg(sd)
     if not watched(cfg, st):
-        return finish(sd, f"STOPPED {hhmm(t0)} | {NOTHING_TO_WATCH.format(sd / 'watch.toml')}")
+        return nothing_line(sd, t0)
     prune(cfg, st)
     cap, p, nxt = decide(cfg, st, session, t0)
     soft, soft_since = [], None
@@ -320,7 +345,7 @@ def run_once(sd, session):
         except (OSError, ValueError) as e:
             return finish(sd, f"DUE {hhmm(now)} | watch.toml unreadable: {e}")
         if not watched(cfg, st):
-            return finish(sd, f"STOPPED {hhmm(now)} | {NOTHING_TO_WATCH.format(sd / 'watch.toml')}")
+            return nothing_line(sd, now)
         ev, status = poll(cfg, st, now)
         save_state(sd, st)
         if ev.soft:
@@ -410,7 +435,7 @@ def cmd_hook():
                 or last.read_text().startswith("STOPPED")
                 or watch.read_text() == TEMPLATE.read_text()):
             return
-        todo = pending(load_cfg(sd, which), load_state(sd))
+        todo = pending(load_cfg(sd), load_state(sd))
     except Exception:  # a broken hook must never trap the session
         return
     if todo:
