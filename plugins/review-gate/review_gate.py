@@ -1,12 +1,30 @@
 #!/usr/bin/env python3
-"""review-gate: hold Claude's `git push` until the code added since the last review is reviewed.
+"""review-gate: hold an agent's `git push` until the code added since the last review is reviewed.
 
-  review-gate hook   PreToolUse hook for Bash (reads the hook JSON on stdin)
-  review-gate plan   what a push from this repo needs now, and why
-  review-gate mark   record HEAD as reviewed (run after the fixes are committed)
+  review-gate hook [claude|codex]   PreToolUse/PostToolUse hook for Bash (hook JSON on stdin)
+  review-gate plan [--by codex]     what a push from this repo needs now, and why
+  review-gate mark --by claude|codex
+                                    record HEAD as reviewed by that tool (after the fixes)
+  review-gate reviews [base]        each review since base: who did it, the commits it covered
+  review-gate cross-review [base]   an independent, report-only review of the commits since
+                                    base that no Claude review or cross-review covered: by
+                                    Claude, or by a fresh Codex session where Claude isn't
+                                    installed or signed in; nothing if there are none
+  review-gate install-codex         add the gate's hooks to Codex's hooks.json (backed up)
+  review-gate uninstall-codex       remove them again
 
-A review is recorded as the commit-message trailer `Review-gate: reviewed`, so it travels
-with the branch across clones, machines and rebases. New code = non-merge commits reachable
+The same code serves Claude Code and Codex CLI: both send the hook JSON with `tool_name`
+"Bash" and the command in `tool_input.command`, and both take the same deny and
+additionalContext replies. The tool is named on the hook's command line (Codex input also
+carries a `turn_id`, which Claude's does not). Only the review steps the gate asks for differ.
+Under Codex they use the newest model of the astra line in Codex's model list (else the
+model set in Codex's config.toml) at medium effort; REVIEW_GATE_CODEX_MODEL overrides it.
+
+A review is recorded as the commit-message trailer `Review-gate: reviewed`, with
+`Review-gate-by: claude|codex` naming the tool (a review without one predates Codex
+support and was Claude's), so it travels with the branch across clones, machines and
+rebases. A review covers the commits since the previous review, or, with the trailer
+`Review-gate-covers: <commit>` that cross-review writes, every commit since that one. New code = non-merge commits reachable
 from HEAD but not from the newest reviewed commit, nor from a remote branch other than this
 branch's own upstream (those went through their own flow). With no reviewed commit yet,
 everything already pushed is the baseline. Scripts run from a file (`./ship.sh`) are not
@@ -23,6 +41,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -42,6 +61,11 @@ DEFAULTS = {
                   "*permission*", "*/.review-gate.toml"],
 }
 TRAILER = "Review-gate: reviewed"
+BY, COVERS = "Review-gate-by", "Review-gate-covers"
+TOOLS = ("claude", "codex")
+CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+WRAPPER = Path.home() / ".local/bin/review-gate"  # install.sh: runs the installed plugin version
+CROSS_TIMEOUT = int(os.environ.get("REVIEW_GATE_CROSS_TIMEOUT") or 3600)  # seconds
 BYPASS = "REVIEW_GATE=skip"
 NOTES = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "review-gate"
 SEPARATOR_CHARS = set(";&|()\n")
@@ -115,7 +139,7 @@ def plan(repo):
                    *others).split()
     revs = ["HEAD", "--not", *reviewed, *others] if reviewed else \
         ["HEAD", "--not", "--exclude=*/HEAD", "--remotes"]
-    commits, lines = changes(repo, revs)
+    commits, lines, _ = changes(repo, revs)
     cfg, warning = config(repo)
     code = {p: n for p, n in lines.items() if n and not matches(p, cfg["skip"])}
     for p in marked_by_attributes(repo, list(code)) if code else ():
@@ -128,20 +152,24 @@ def plan(repo):
 
 
 def changes(repo, revs):
-    commits, lines = [], {}
+    """([[commit, parents…]] newest first, {path: lines} summed, {commit: {path: lines}})."""
+    commits, lines, per_commit = [], {}, {}
     out = git(repo, "log", "-z", "--no-merges", "--topo-order", "--numstat", "-M",
               "--format=%x01%H %P", *revs)
     for chunk in out.split("\x01")[1:]:
         head, _, stats = chunk.partition("\0")
         commits.append(head.split())
+        mine = per_commit.setdefault(commits[-1][0], {})
         fields = (e.lstrip("\n") for e in stats.split("\0"))
         for entry in filter(None, fields):
             added, deleted, path = entry.split("\t", 2)
             if not path:  # a moved file: its old and new paths follow, and only edits count
                 next(fields, None)
                 path = next(fields, "")
-            lines[path] = lines.get(path, 0) + sum(int(n) for n in (added, deleted) if n.isdigit())
-    return commits, lines
+            n = sum(int(n) for n in (added, deleted) if n.isdigit())
+            lines[path] = lines.get(path, 0) + n
+            mine[path] = mine.get(path, 0) + n
+    return commits, lines, per_commit
 
 
 def review_range(repo, commits):
@@ -154,7 +182,7 @@ def review_range(repo, commits):
     return f"{git(repo, 'hash-object', '-t', 'tree', '/dev/null')}..HEAD"
 
 
-def decide(p, bypass=False):
+def decide(p, bypass=False, tool="claude"):
     """('clear' | 'skip' | 'note' | 'review', message)."""
     n, k = p["lines"], len(p["commits"])
     if not k:
@@ -170,10 +198,52 @@ def decide(p, bypass=False):
         return "note", (f"review-gate: review skipped ({n} changed code lines, under "
                         f"{p['min_lines']}), but they touch {', '.join(p['sensitive'][:5])}. "
                         f"A review can still be asked for if the change is risky.")
+    steps = codex_steps(p["range"]) if tool == "codex" else \
+        "Run the review-gate skill, then push again."
     return "review", (f"review-gate: this push carries {n} changed code lines in {k} commits "
-                      f"since {p['since']} ({p['range']}), unreviewed. Run the review-gate skill, "
-                      f"then push again. If the user asked to push without review, prefix the "
-                      f"push command with {BYPASS}.")
+                      f"since {p['since']} ({p['range']}), unreviewed. {steps} If the user asked "
+                      f"to push without review, prefix the push command with {BYPASS}.")
+
+
+def codex_model():
+    """REVIEW_GATE_CODEX_MODEL, else the newest astra model in Codex's model list, else the
+    model in Codex's config.toml, else None (Codex's own default)."""
+    if os.environ.get("REVIEW_GATE_CODEX_MODEL"):
+        return os.environ["REVIEW_GATE_CODEX_MODEL"]
+    with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+        models = json.loads((CODEX_HOME / "models_cache.json").read_text())
+        models = models.get("models", []) if isinstance(models, dict) else models
+        found = (re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-astra", str(e.get("slug", ""))) for e in models)
+        astra = [(tuple(int(x) for x in m[1].split(".")), m[0]) for m in found if m]
+        if astra:
+            return max(astra)[1]
+    if tomllib:
+        with contextlib.suppress(OSError, ValueError):
+            model = tomllib.loads((CODEX_HOME / "config.toml").read_text()).get("model")
+            if isinstance(model, str) and model:
+                return model
+    return None
+
+
+def codex_opts(model):
+    """Codex options for the model (if known) at medium effort."""
+    return ([f"model={json.dumps(model)}"] if model else []) + ['model_reasoning_effort="medium"']
+
+
+def codex_steps(rng):
+    """The review a Codex session runs: simplify, then Codex's own review, both on the newest
+    astra model at medium effort, then the tests and the mark."""
+    base = rng.split("..")[0] if ".." in rng else "HEAD"
+    opts = " ".join(f"-c {shlex.quote(o)}" for o in codex_opts(codex_model()))
+    simplify = ("Simplify the changes in " + rng + ": reuse existing code, remove duplication "
+                "and dead code, make it clearer and cheaper, with no change in behaviour. Edit "
+                "the files; do not commit.")
+    return (f"Review it with Codex, in the repo: (1) `codex exec {opts} --sandbox workspace-write "
+            f"{shlex.quote(simplify)} </dev/null`, check its edits and commit them "
+            f"(\"Review: simplify\"); (2) `codex review {opts} --base {base} </dev/null` (report "
+            f"only), fix each real finding and commit (\"Review: fixes\"); (3) run the project's "
+            f"tests and fix what breaks; (4) `review-gate mark --by codex`, then push again. Tell "
+            f"the user what the review changed.")
 
 
 def pushes(command, cwd, shell_vars=None):
@@ -269,7 +339,7 @@ def inline_heredocs(command):
     return "\n".join(out)
 
 
-def hook():
+def hook(tool=None):
     """PreToolUse: deny an unreviewed push (the reason goes to Claude), or save its notes.
     PostToolUse: give the saved notes to Claude to tell the user, so a push that fails says
     nothing (PreToolUse context reaches Claude only with an allow, which would skip the
@@ -277,6 +347,7 @@ def hook():
     try:
         data = json.load(sys.stdin)
         event, key = data.get("hook_event_name"), str(data.get("tool_use_id") or "")
+        tool = tool or ("codex" if "turn_id" in data else "claude")
     except Exception as e:
         print(json.dumps({"systemMessage": f"review-gate failed, push not checked: {e!r}"}))
         return
@@ -287,7 +358,7 @@ def hook():
                   f"Pass this on to the user in your reply: {saved.read_text()}"}}))
             saved.unlink()
         return
-    deny, notes = check(data)
+    deny, notes = check(data, tool)
     if deny:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                                  "permissionDecision": "deny",
@@ -310,7 +381,7 @@ def save_note(path, text):
         return False
 
 
-def check(data):
+def check(data, tool="claude"):
     """(deny reason or None, notes) for the pushes in a Bash command."""
     try:
         command = data.get("tool_input", {}).get("command", "")
@@ -328,7 +399,7 @@ def check(data):
             continue
         if p["warning"]:
             notes.append(f"review-gate: {p['warning']}.")
-        kind, msg = decide(p, bypass)
+        kind, msg = decide(p, bypass, tool)
         if kind == "review":
             return msg, notes
         if kind == "note":
@@ -336,9 +407,9 @@ def check(data):
     return None, notes
 
 
-def show(repo):
+def show(repo, tool="claude"):
     p = plan(repo)
-    kind, msg = decide(p)
+    kind, msg = decide(p, tool=tool)
     print(f"since {p['since']}: {len(p['commits'])} commits, {p['lines']} changed code lines "
           f"(threshold {p['min_lines']}) -> {kind}")
     for path, n in sorted(p["code"].items(), key=lambda x: -x[1]):
@@ -351,31 +422,285 @@ def show(repo):
         print(msg)
 
 
-def mark(repo):
-    """Add the trailer to HEAD if it is unpushed, else record it in an empty commit."""
+def mark(repo, by):
+    """Add the trailers to HEAD if it is unpushed, else record them in an empty commit."""
     if git(repo, "status", "--porcelain", "--untracked-files=no"):
         sys.exit("uncommitted changes: commit the review fixes first")
     if git(repo, "log", "-1", "--format=%(trailers:key=Review-gate,valueonly)") == "reviewed":
         print("HEAD is already marked reviewed")
         return
+    trailers = ["--trailer", TRAILER, "--trailer", f"{BY}: {by}"]
     pushed = git(repo, "branch", "-r", "--contains", "HEAD")
     if pushed:
-        git(repo, "commit", "--allow-empty", "-q", "-m", "Review: no changes", "--trailer", TRAILER)
+        git(repo, "commit", "--allow-empty", "-q", "-m", "Review: no changes", *trailers)
     else:
-        git(repo, "commit", "--amend", "--no-edit", "-q", "--trailer", TRAILER)
+        git(repo, "commit", "--amend", "--no-edit", "-q", *trailers)
     print(f"reviewed up to {git(repo, 'rev-parse', '--short=12', 'HEAD')}"
           f"{' (empty commit: HEAD was already pushed)' if pushed else ''}")
 
 
-def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "plan"
-    if cmd == "hook":
-        hook()
-        return
-    if cmd not in ("plan", "mark"):
-        sys.exit(__doc__)
+def base_commit(repo, base=None):
+    """(base as named, the commit where HEAD left it). The default base is the remote's
+    default branch."""
+    if base is None:
+        base = next((r for r in ("origin/HEAD", "origin/main", "origin/master")
+                     if git(repo, "rev-parse", "-q", "--verify", f"{r}^{{commit}}", check=False)),
+                    None)
+        if base is None:
+            raise RuntimeError("no origin/HEAD, origin/main or origin/master: name the base")
+    found = git(repo, "merge-base", "HEAD", base, check=False)
+    if not found:
+        raise RuntimeError(f"{base} is not a commit that shares history with HEAD")
+    return base, found
+
+
+def review_log(repo, base):
+    """The reviews since base, oldest first: {commit, by, covers, covered: [commits]}."""
+    fmt = (f"%H%x1f%(trailers:key={BY},valueonly,separator=%x2c)"
+           f"%x1f%(trailers:key={COVERS},valueonly,separator=%x2c)")
+    out = git(repo, "log", "-z", "--reverse", "--topo-order", f"--grep=^{TRAILER}$",
+              f"--format={fmt}", f"{base}..HEAD")
+    reviews = []
+    for rec in filter(None, out.split("\0")):
+        sha, by, covers = (rec.strip("\n").split("\x1f") + ["", ""])[:3]
+        reviews.append({"commit": sha, "by": by.split(",")[0].strip() or "claude",
+                        "covers": covers.split(",")[0].strip() or None})
+    for r in reviews:
+        if r["covers"] and git(repo, "rev-parse", "-q", "--verify", f"{r['covers']}^{{commit}}",
+                               check=False):
+            stop = [r["covers"]]
+        elif r["covers"]:  # its base is gone (a rebase): count it as covering since base
+            stop = [base]
+        else:
+            below = set(git(repo, "rev-list", r["commit"], "--not", base).split())
+            stop = [base] + [o["commit"] for o in reviews
+                             if o is not r and o["commit"] in below]
+        r["covered"] = git(repo, "rev-list", "--no-merges", r["commit"], "--not", *stop).split()
+    return reviews
+
+
+def cross_todo(repo, base):
+    """(reviews, commits since base that change code and no Claude review or cross-review
+    covered, oldest first)."""
+    reviews = review_log(repo, base)
+    done = {c for r in reviews if r["by"] == "claude" or r["covers"] for c in r["covered"]}
+    commits, lines, per_commit = changes(repo, ["HEAD", "--not", base])
+    cfg, _ = config(repo)
+    code = {p for p, n in lines.items() if n and not matches(p, cfg["skip"])}
+    code -= marked_by_attributes(repo, list(code)) if code else set()
+    todo = [c[0] for c in reversed(commits)
+            if c[0] not in done and any(p in code for p in per_commit.get(c[0], {}))]
+    return reviews, todo
+
+
+def reviews(base=None):
+    repo = git(Path.cwd(), "rev-parse", "--show-toplevel")
+    base, found = base_commit(repo, base)
+    log, todo = cross_todo(repo, found)
+    print(f"reviews since {base} ({found[:12]}):" if log else f"no reviews since {base}")
+    for r in log:
+        kind = f"cross-review of everything since {r['covers'][:12]}" if r["covers"] else "review"
+        print(f"  {r['commit'][:12]}  {r['by']} {kind}: {len(r['covered'])} commits "
+              f"({' '.join(c[:12] for c in reversed(r['covered']))})")
+    print(f"commits with code that no Claude review or cross-review covered: "
+          f"{' '.join(c[:12] for c in todo) or 'none'}")
+
+
+def tool_cmd(name):
+    """The command that runs Claude or Codex (REVIEW_GATE_CLAUDE / REVIEW_GATE_CODEX)."""
+    return shlex.split(os.environ.get(f"REVIEW_GATE_{name.upper()}") or name)
+
+
+def claude_ready():
+    """Claude Code is installed and signed in."""
+    cmd = tool_cmd("claude")
+    if not shutil.which(cmd[0]):
+        return False
     try:
-        {"plan": show, "mark": mark}[cmd](Path.cwd())
+        p = subprocess.run([*cmd, "auth", "status", "--json"], capture_output=True, text=True,
+                           timeout=60, stdin=subprocess.DEVNULL)
+        return p.returncode == 0 and json.loads(p.stdout).get("loggedIn") is True
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return False
+
+
+def run_review(tool, repo, prompt):
+    """(report, None) or (None, why it failed)."""
+    if tool == "claude":
+        cmd = [*tool_cmd("claude"), "-p", "--model", "opus", "--effort", "medium",
+               "--allowedTools", "Read,Grep,Glob,Bash(git show:*),Bash(git diff:*),Bash(git log:*)",
+               "--disallowedTools", "Edit,Write,NotebookEdit"]  # variadic: prompt on stdin
+        stdin = prompt
+    else:
+        opts = [a for o in codex_opts(codex_model()) for a in ("-c", o)]
+        cmd = [*tool_cmd("codex"), "exec", "--ephemeral", "--sandbox", "read-only",
+               "-C", str(repo), *opts, prompt]
+        stdin = ""  # Codex waits for stdin to close
+    if not shutil.which(cmd[0]):
+        return None, f"{cmd[0]} is not installed"
+    try:
+        p = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=CROSS_TIMEOUT,
+                           input=stdin)
+    except subprocess.TimeoutExpired:
+        return None, f"no report within {CROSS_TIMEOUT} s (REVIEW_GATE_CROSS_TIMEOUT)"
+    except OSError as e:
+        return None, repr(e)
+    if p.returncode or not p.stdout.strip():
+        tail = (p.stderr.strip().splitlines() or ["no output"])[-1][:300]
+        return None, f"exit {p.returncode}: {tail}"
+    return p.stdout.strip(), None
+
+
+def cross_review(base=None):
+    """An independent, report-only review of the commits no Claude review or cross-review has
+    covered. Claude does it (`claude -p`, Opus, medium effort); where Claude isn't installed,
+    signed in or able to finish, a fresh Codex session does. The report is kept in the git
+    directory, and an empty commit records the review."""
+    repo = git(Path.cwd(), "rev-parse", "--show-toplevel")
+    base, found = base_commit(repo, base)
+    _, todo = cross_todo(repo, found)
+    if not todo:
+        print(f"cross-review: Claude already reviewed every commit with code since {base} "
+              f"({found[:12]}); nothing to do.")
+        return
+    if git(repo, "status", "--porcelain", "--untracked-files=no"):
+        sys.exit("cross-review: uncommitted changes; commit or stash them first")
+    listed = " ".join(c[:12] for c in todo)
+    prompt = (f"Review these commits of the git repository at {repo} for correctness bugs, "
+              f"security problems and broken rules of the project's AGENTS.md or CLAUDE.md, if "
+              f"any. Report only: do not edit any file, do not commit, do not push. Commits, "
+              f"oldest first: {listed}. Read each with `git show <commit>`, and the code around "
+              f"it as needed. For each finding give the file and line, what goes wrong and when, "
+              f"a suggested fix, and how sure you are. End with the number of findings; if there "
+              f"are none, say so.")
+    notes, tool = [], "claude"
+    if not claude_ready():
+        notes.append("Claude is not installed or not signed in here, so a fresh Codex session "
+                     "did the independent review instead.")
+        tool = "codex"
+    report, why = run_review(tool, repo, prompt)
+    if report is None and tool == "claude":
+        notes.append(f"Claude's review failed ({why}), so a fresh Codex session did it instead.")
+        tool = "codex"
+        report, why = run_review(tool, repo, prompt)
+    if report is None:
+        sys.exit(" ".join(["cross-review:", *notes, f"{tool} failed: {why}.", "Nothing recorded."]))
+    head = git(repo, "rev-parse", "HEAD")
+    out = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / \
+        "review-gate" / f"cross-review-{head[:12]}-{tool}.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(f"# Cross-review by {tool} (report only)\n\nBase: {base} ({found})\n"
+                   f"Commits: {listed}\n{' '.join(notes)}\n\n{report}\n")
+    body = f"Commits reviewed: {listed}\n" + "".join(f"\n{n}\n" for n in notes)
+    git(repo, "commit", "--allow-empty", "-q", "-m", f"Review: cross-review by {tool} (report only)",
+        "-m", body, "--trailer", TRAILER, "--trailer", f"{BY}: {tool}",
+        "--trailer", f"{COVERS}: {found}")
+    print(report)
+    print(f"\ncross-review by {tool} of {len(todo)} commits ({listed}); report saved to {out}; "
+          f"recorded in {git(repo, 'rev-parse', '--short=12', 'HEAD')}. It changed no code: "
+          f"fix the real findings and commit.{' ' + ' '.join(notes) if notes else ''}")
+
+
+def is_gate_hook(h):
+    return isinstance(h, dict) and re.search(r"review-gate['\"]? hook", str(h.get("command", "")))
+
+
+def write_hooks(path, cfg):
+    """Write Codex's hooks.json, after copying the old file aside."""
+    path = path.resolve()
+    if path.exists():
+        backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+        shutil.copy2(path, backup)
+        print(f"backed up {path} to {backup.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def codex_hooks():
+    path = CODEX_HOME / "hooks.json"
+    try:
+        cfg = json.loads(path.read_text()) if path.exists() else {}
+    except (OSError, ValueError) as e:
+        sys.exit(f"{path} is unreadable ({e}); not changed")
+    if not isinstance(cfg, dict) or not isinstance(cfg.setdefault("hooks", {}), dict):
+        sys.exit(f"{path} is not a hooks file; not changed")
+    return path, cfg
+
+
+def install_codex():
+    """Append the gate's PreToolUse and PostToolUse hooks to Codex's hooks.json, after the
+    hooks already there (whose trust Codex keys by position), or update them in place."""
+    if not os.access(WRAPPER, os.X_OK):
+        sys.exit(f"{WRAPPER} is missing: run the repository's install.sh first (it adds the "
+                 f"command that runs the plugin version Claude Code has installed)")
+    path, cfg = codex_hooks()
+    command = f"{shlex.quote(str(WRAPPER))} hook codex"
+    changed = False
+    for event in ("PreToolUse", "PostToolUse"):
+        groups = cfg["hooks"].setdefault(event, [])
+        ours = [h for g in groups for h in g.get("hooks", []) if is_gate_hook(h)]
+        for h in ours:
+            if h.get("command") != command:
+                h["command"], changed = command, True
+        if not ours:
+            groups.append({"matcher": "Bash", "hooks": [
+                {"type": "command", "command": command, "timeout": 15}]})
+            changed = True
+    if not changed:
+        print(f"review-gate's hooks are already in {path}")
+        return
+    write_hooks(path, cfg)
+    print(f"added review-gate's hooks to {path}. Codex runs a new hook only once it is trusted: "
+          f"start Codex, open /hooks and trust the two review-gate hooks.")
+
+
+def uninstall_codex():
+    path, cfg = codex_hooks()
+    changed = False
+    for event, groups in list(cfg["hooks"].items()):
+        for g in list(groups):
+            kept = [h for h in g.get("hooks", []) if not is_gate_hook(h)]
+            if len(kept) != len(g.get("hooks", [])):
+                changed = True
+                g["hooks"] = kept
+                if not kept:
+                    groups.remove(g)
+        if changed and not groups:
+            del cfg["hooks"][event]
+    if not changed:
+        print(f"no review-gate hooks in {path}")
+        return
+    write_hooks(path, cfg)
+    print(f"removed review-gate's hooks from {path}")
+
+
+COMMANDS = {"plan": show, "mark": mark, "reviews": reviews, "cross-review": cross_review,
+            "install-codex": install_codex, "uninstall-codex": uninstall_codex}
+
+
+def main():
+    args = sys.argv[1:] or ["plan"]
+    cmd, rest, by = args[0], args[1:], None
+    if "--by" in rest:
+        i = rest.index("--by")
+        by, rest = (rest[i + 1] if i + 1 < len(rest) else ""), rest[:i] + rest[i + 2:]
+    if cmd == "hook":
+        hook(rest[0] if rest and rest[0] in TOOLS else None)
+        return
+    if cmd not in COMMANDS or (by is not None and by not in TOOLS) or len(rest) > 1 or \
+            (rest and cmd.endswith("codex")):
+        sys.exit(__doc__)
+    if cmd == "mark" and by is None:
+        sys.exit("say which tool reviewed: review-gate mark --by claude, or --by codex")
+    try:
+        if cmd == "plan":
+            show(Path.cwd(), by or "claude")
+        elif cmd == "mark":
+            mark(Path.cwd(), by)
+        else:
+            COMMANDS[cmd](*rest)
     except RuntimeError as e:
         sys.exit(str(e))
 

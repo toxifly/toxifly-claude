@@ -43,10 +43,10 @@ def code(n, tag="x"):
     return "".join(f"{tag}{i} = {i}\n" for i in range(n))
 
 
-def hook(work, command, event="PreToolUse", key="toolu_1"):
+def hook(work, command, event="PreToolUse", key="toolu_1", args=(), **extra):
     data = {"cwd": str(work), "hook_event_name": event, "tool_use_id": key,
-            "tool_input": {"command": command}}
-    out = subprocess.run([sys.executable, str(ROOT / "review_gate.py"), "hook"],
+            "tool_input": {"command": command}, **extra}
+    out = subprocess.run([sys.executable, str(ROOT / "review_gate.py"), "hook", *args],
                          input=json.dumps(data), capture_output=True, text=True, check=True,
                          env={**os.environ, "XDG_STATE_HOME": str(TMP / "state")}).stdout
     return json.loads(out) if out.strip() else None
@@ -79,7 +79,7 @@ def test_decisions_by_size_kind_and_sensitivity():
 def test_mark_amends_unpushed_head_and_the_next_range_starts_after_it():
     w = repo("mark")
     commit(w, "app.py", code(40))
-    rg.mark(w)
+    rg.mark(w, "claude")
     assert rg.TRAILER in sh(w, "git", "log", "-1", "--format=%B")
     assert sh(w, "git", "rev-list", "--count", "HEAD") == "2"  # amended, no extra commit
     assert rg.decide(rg.plan(w))[0] == "clear"
@@ -92,14 +92,14 @@ def test_mark_on_a_pushed_head_adds_an_empty_commit():
     w = repo("pushed")
     commit(w, "app.py", code(40))
     sh(w, "git", "push", "-q")
-    rg.mark(w)
+    rg.mark(w, "claude")
     assert sh(w, "git", "log", "-1", "--format=%s") == "Review: no changes"
 
 
 def test_upstream_code_pushed_without_review_stays_in_the_next_review():
     w = repo("bypass")
     commit(w, "a.py", code(40))
-    rg.mark(w)
+    rg.mark(w, "claude")
     sh(w, "git", "push", "-q")
     commit(w, "b.py", code(40, "b"))
     sh(w, "git", "push", "-q")  # e.g. REVIEW_GATE=skip, or pushed by hand
@@ -162,10 +162,10 @@ def test_every_reviewed_branch_is_excluded_after_a_merge():
     w = repo("merge")
     sh(w, "git", "checkout", "-q", "-b", "a")
     commit(w, "a.py", code(40, "a"))
-    rg.mark(w)
+    rg.mark(w, "claude")
     sh(w, "git", "checkout", "-q", "-b", "b", "HEAD~1")
     commit(w, "b.py", code(40, "b"))
-    rg.mark(w)
+    rg.mark(w, "claude")
     sh(w, "git", "merge", "-q", "--no-edit", "a")
     assert rg.decide(rg.plan(w))[0] == "clear"
 
@@ -187,7 +187,7 @@ def test_subdirectory_unicode_names_and_a_repo_without_remotes():
 def test_a_moved_file_counts_only_its_edits():
     w = repo("moves")
     commit(w, "old dir/app.py", code(100))
-    rg.mark(w)
+    rg.mark(w, "claude")
     sh(w, "git", "mv", "old dir", "new dir")
     (w / "new dir/app.py").write_text(code(100) + "extra = 1\n")
     sh(w, "git", "commit", "-qam", "move")
@@ -220,6 +220,185 @@ def test_an_unusable_config_keeps_the_defaults_and_says_so():
     out = hook(w, "git push")
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "unreadable" in context(w, "REVIEW_GATE=skip git push")
+
+
+# Codex: the input as Codex CLI 0.178 sends it (tool_use_id "exec-…", plus turn_id and model)
+CODEX = {"session_id": "s", "turn_id": "t", "model": "m", "permission_mode": "default",
+         "tool_name": "Bash"}
+
+
+def test_codex_input_gets_codex_review_steps_and_the_same_reply_format():
+    w = repo("codexhook")
+    commit(w, "app.py", code(40))
+    for args in (["codex"], []):  # named on the command line, or known by its turn_id
+        out = hook(w, "git push", key="exec-1a2b", args=args, **CODEX)["hookSpecificOutput"]
+        reason = out["permissionDecisionReason"]
+        assert out["permissionDecision"] == "deny" and out["hookEventName"] == "PreToolUse"
+        assert "codex review" in reason and "--by codex" in reason and "medium" in reason
+        assert "review-gate skill" not in reason
+    claude = hook(w, "git push", args=["claude"])["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "review-gate skill" in claude and "codex" not in claude
+    assert hook(w, "REVIEW_GATE=skip git push", key="exec-9", args=["codex"], **CODEX) is None
+    out = hook(w, "REVIEW_GATE=skip git push", "PostToolUse", key="exec-9", args=["codex"],
+               tool_response="ok", **CODEX)["hookSpecificOutput"]
+    assert out["hookEventName"] == "PostToolUse" and "without review" in out["additionalContext"]
+
+
+def test_codex_model_is_the_newest_astra_else_the_configured_one_and_never_pinned():
+    home, saved = TMP / "codexmodel", rg.CODEX_HOME
+    home.mkdir()
+    rg.CODEX_HOME = home
+    try:
+        assert rg.codex_model() is None and rg.codex_opts(None) == ['model_reasoning_effort="medium"']
+        (home / "config.toml").write_text('model = "my-model"\n')
+        assert rg.codex_model() == "my-model"
+        (home / "models_cache.json").write_text(json.dumps([{"slug": s} for s in (
+            "gpt-6.2-astra", "gpt-6.10-astra", "gpt-7-sol", "gpt-6-astra", "codex-auto-review")]))
+        assert rg.codex_model() == "gpt-6.10-astra"
+        assert rg.codex_opts("gpt-6.10-astra")[0] == 'model="gpt-6.10-astra"'
+        assert "-c 'model=\"gpt-6.10-astra\"'" in rg.codex_steps("abc..HEAD")
+        assert "--base abc " in rg.codex_steps("abc..HEAD")
+        os.environ["REVIEW_GATE_CODEX_MODEL"] = "override"
+        assert rg.codex_model() == "override"
+    finally:
+        os.environ.pop("REVIEW_GATE_CODEX_MODEL", None)
+        rg.CODEX_HOME = saved
+
+
+def run(work, *args, **env):
+    return subprocess.run([sys.executable, str(ROOT / "review_gate.py"), *args], cwd=work,
+                          capture_output=True, text=True, env={**os.environ, **env})
+
+
+def by(work, rev="HEAD"):
+    return sh(work, "git", "log", "-1", "--format=%(trailers:key=Review-gate-by,valueonly)", rev)
+
+
+def test_mark_records_which_tool_reviewed_and_asks_when_not_told():
+    w = repo("markby")
+    commit(w, "a.py", code(40))
+    assert run(w, "mark").returncode and "--by" in run(w, "mark").stderr
+    assert run(w, "mark", "--by", "gpt").returncode
+    assert run(w, "mark", "--by", "codex").returncode == 0 and by(w) == "codex"
+    assert rg.decide(rg.plan(w))[0] == "clear"
+
+
+FAKE = TMP / "fake-tool"
+FAKE.write_text("""#!/usr/bin/env python3
+import json, os, sys, time
+if sys.argv[1:3] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": os.environ.get("FAKE_LOGGED_IN") == "1"}))
+    sys.exit(0)
+name = os.environ["FAKE_NAME"] if len(sys.argv) < 2 or sys.argv[1] != "exec" else "codex"
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(json.dumps([name] + sys.argv[1:] + [sys.stdin.read()]) + "\\n")
+if name in os.environ.get("FAKE_FAIL", ""):
+    sys.exit("out of credit")
+time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
+print(f"{name} report: 0 findings")
+""")
+FAKE.chmod(0o755)
+
+
+def cross(work, log, **env):
+    base = {"REVIEW_GATE_CLAUDE": str(FAKE), "REVIEW_GATE_CODEX": str(FAKE), "FAKE_NAME": "claude",
+            "FAKE_LOGGED_IN": "1", "FAKE_LOG": str(log)}
+    return run(work, "cross-review", **{**base, **env})
+
+
+def calls(log):
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def test_cross_review_covers_only_what_no_claude_review_did():
+    w, log = repo("cross"), TMP / "cross.log"
+    sh(w, "git", "checkout", "-q", "-b", "work")
+    commit(w, "a.py", code(40, "a"), "a")
+    rg.mark(w, "claude")
+    out = cross(w, log)
+    assert out.returncode == 0 and "nothing to do" in out.stdout and not calls(log), out
+    commit(w, "b.py", code(40, "b"), "b")
+    rg.mark(w, "codex")
+    b = sh(w, "git", "rev-parse", "HEAD")
+    commit(w, "notes.md", "words\n" * 50, "docs only")
+    reviews, todo = rg.cross_todo(w, rg.base_commit(w)[1])
+    assert [r["by"] for r in reviews] == ["claude", "codex"] and todo == [b]
+    assert [len(r["covered"]) for r in reviews] == [1, 1]
+    out = cross(w, log)
+    assert out.returncode == 0 and "claude report: 0 findings" in out.stdout, out
+    (call,) = calls(log)
+    assert call[0] == "claude" and call[call.index("--model") + 1] == "opus"
+    assert call[call.index("--effort") + 1] == "medium" and b[:12] in call[-1]
+    assert call[call.index("--disallowedTools") + 1] == "Edit,Write,NotebookEdit"
+    assert by(w) == "claude" and sh(w, "git", "show", "-s", "--format=%B").count(b[:12]) == 1
+    covers = sh(w, "git", "log", "-1", "--format=%(trailers:key=Review-gate-covers,valueonly)")
+    assert covers == sh(w, "git", "rev-parse", "origin/main")
+    git_dir = Path(sh(w, "git", "rev-parse", "--absolute-git-dir"))
+    (report,) = (git_dir / "review-gate").glob("cross-review-*-claude.md")
+    assert "claude report" in report.read_text()
+    assert rg.cross_todo(w, rg.base_commit(w)[1])[1] == []
+    out = cross(w, log)
+    assert "nothing to do" in out.stdout and len(calls(log)) == 1
+    assert "1 commits" in run(w, "reviews").stdout and "covered: none" in run(w, "reviews").stdout
+
+
+def test_cross_review_without_claude_runs_a_fresh_codex_session_and_says_so():
+    for case, env in (("absent", {"REVIEW_GATE_CLAUDE": str(TMP / "no-such-claude")}),
+                      ("signedout", {"FAKE_LOGGED_IN": "0"}), ("fails", {"FAKE_FAIL": "claude"})):
+        w, log = repo(f"solo-{case}"), TMP / f"solo-{case}.log"
+        commit(w, "a.py", code(40), "a")
+        rg.mark(w, "codex")
+        out = cross(w, log, **env)
+        assert out.returncode == 0 and "codex report" in out.stdout, (case, out)
+        assert "Codex session" in out.stdout and by(w) == "codex", case
+        call = calls(log)[-1]
+        assert call[:4] == ["codex", "exec", "--ephemeral", "--sandbox"] and "read-only" in call
+        assert 'model_reasoning_effort="medium"' in call
+        assert "Codex session" in sh(w, "git", "show", "-s", "--format=%B")
+        assert "nothing to do" in cross(w, log, **env).stdout, case
+
+
+def test_cross_review_fails_loudly_and_records_nothing_when_no_review_can_be_had():
+    w, log = repo("nobody"), TMP / "nobody.log"
+    commit(w, "a.py", code(40), "a")
+    head = sh(w, "git", "rev-parse", "HEAD")
+    out = cross(w, log, FAKE_FAIL="claude codex")
+    assert out.returncode and "Nothing recorded" in out.stderr and "out of credit" in out.stderr
+    out = cross(w, log, FAKE_SLEEP="5", REVIEW_GATE_CROSS_TIMEOUT="1",
+                REVIEW_GATE_CLAUDE=str(TMP / "no-such-claude"))
+    assert out.returncode and "no report within 1 s" in out.stderr, out
+    assert sh(w, "git", "rev-parse", "HEAD") == head
+    (w / "a.py").write_text("dirty\n")
+    assert "uncommitted" in cross(w, log).stderr
+
+
+def test_install_codex_appends_after_the_users_hooks_backs_up_and_uninstalls_cleanly():
+    home = TMP / "home"
+    codex = home / ".codex"
+    codex.mkdir(parents=True)
+    env = {"HOME": str(home), "CODEX_HOME": str(codex)}
+    own = {"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "mine"}]}],
+                     "Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
+    (codex / "hooks.json").write_text(json.dumps(own))
+    out = run(TMP, "install-codex", **env)
+    assert out.returncode and "install.sh" in out.stderr
+    assert json.loads((codex / "hooks.json").read_text()) == own  # untouched
+    wrapper = home / ".local/bin/review-gate"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_text("#!/bin/sh\n")
+    wrapper.chmod(0o755)
+    assert run(TMP, "install-codex", **env).returncode == 0
+    cfg = json.loads((codex / "hooks.json").read_text())
+    post, pre = cfg["hooks"]["PostToolUse"], cfg["hooks"]["PreToolUse"]
+    assert post[0] == own["hooks"]["PostToolUse"][0] and cfg["hooks"]["Stop"] == own["hooks"]["Stop"]
+    for groups in (pre, post):
+        assert groups[-1]["matcher"] == "Bash"
+        assert groups[-1]["hooks"][0]["command"] == f"{wrapper} hook codex"
+    assert len(list(codex.glob("hooks.json.bak-*"))) == 1
+    assert "already" in run(TMP, "install-codex", **env).stdout
+    assert run(TMP, "uninstall-codex", **env).returncode == 0
+    assert json.loads((codex / "hooks.json").read_text()) == own
+    assert "no review-gate hooks" in run(TMP, "uninstall-codex", **env).stdout
 
 
 if __name__ == "__main__":
