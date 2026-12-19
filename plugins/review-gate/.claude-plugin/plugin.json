@@ -1,6 +1,6 @@
 {
   "name": "review-gate",
-  "description": "Hold Claude's git push until the code added since the last review has been simplified and reviewed",
+  "description": "Hold Claude's (and Codex's) git push until the code added since the last review has been simplified and reviewed",
   "author": {"name": "Adrian"},
   "license": "MIT"
 }

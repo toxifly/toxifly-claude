@@ -55,4 +55,7 @@ done
 if command -v crontab >/dev/null && crontab -l 2>/dev/null | grep -q '# claude-tick auto-update'; then
     { crontab -l | grep -v '# claude-tick auto-update' || true; } | crontab -
 fi
+if command -v codex >/dev/null; then
+    echo "Codex found: \`review-gate install-codex\` adds the same review gate to Codex (not done here)"
+fi
 echo "installed tick@$MARKET and review-gate@$MARKET (auto-update on); new sessions load them, running ones after /reload-plugins"
