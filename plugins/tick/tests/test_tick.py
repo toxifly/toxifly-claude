@@ -679,6 +679,20 @@ def test_a_failed_queue_ends_with_a_due_line_and_the_guard_then_speaks():
     assert stop_hook("cx-qfail", codex=True)["decision"] == "block"
 
 
+def test_a_failure_ends_a_job_until_it_is_restarted():
+    w = {"name": "f", "log": "x", "tmux": "f"}
+    st = {}
+    evaluator(st, 0).job(w, {"fail": ["BOOM"], "tmux_created": 100.0}, None)
+    assert cli.pending({"watch": [w]}, st) == [], st
+    evaluator(st, 1).job(w, {"tmux_created": 100.0}, None)
+    assert cli.pending({"watch": [w]}, st) == []  # same session: still failed
+    evaluator(st, 2).job(w, {"tmux_created": 200.0}, None)  # tmux session recreated
+    assert cli.pending({"watch": [w]}, st) == ["f"], st
+    evaluator(st, 3).job(w, {"fail": ["BOOM2"]}, None)
+    evaluator(st, 4).job(w, {"truncated": ["x"]}, None)  # log rewritten from the start
+    assert cli.pending({"watch": [w]}, st) == ["f"], st
+
+
 def test_codex_sleep_policy_reads_the_rollout_and_never_compacts():
     rollout("cx-cost", "\n".join(json.dumps(x) for x in (
         {"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
