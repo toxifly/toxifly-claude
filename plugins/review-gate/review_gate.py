@@ -69,6 +69,9 @@ CROSS_TIMEOUT = int(os.environ.get("REVIEW_GATE_CROSS_TIMEOUT") or 3600)  # seco
 BYPASS = "REVIEW_GATE=skip"
 NOTES = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "review-gate"
 SEPARATOR_CHARS = set(";&|()\n")
+# git subcommands that move the branch: a push after one in the same command would carry
+# commits the hook can't see (`commit` is counted instead, see plan)
+MOVERS = {"merge", "cherry-pick", "am", "rebase", "reset", "checkout", "switch", "pull", "revert"}
 # wrapper -> its options that take a value
 WRAPPERS = {"env": {"-u", "-C", "-S", "--unset", "--chdir"}, "time": {"-f", "-o"},
             "nohup": set(), "command": set(), "exec": {"-a"}, "nice": {"-n"},
@@ -289,12 +292,13 @@ def codex_steps(rng):
             f"the user what the review changed.")
 
 
-def pushes(command, cwd, shell_vars=None, committed=None):
+def pushes(command, cwd, shell_vars=None, committed=None, events=None):
     """(directory, bypass) for each `git push` in a shell command, following `cd`, `git -C`,
     wrappers (`sudo`, `timeout`, …), variables, and scripts passed by `bash -c` or heredoc.
     Quoted text is data: `echo "git push"` is not a push. A directory that can't be resolved
     (`cd $(…)`) leaves the current one; a `cd` inside `( … )` ends with it. The directory of
-    each `git commit` goes into `committed`, if given."""
+    each `git commit` goes into `committed`, if given, and `events` (if given) gets, in order,
+    ("move", directory, subcommand) for each git command in MOVERS and ("push", directory)."""
     lex = shlex.shlex(inline_heredocs(command.replace("\\\n", " ")), posix=True,
                       punctuation_chars="();<>|&\n")
     lex.whitespace, lex.whitespace_split = " \t\r", True
@@ -323,17 +327,23 @@ def pushes(command, cwd, shell_vars=None, committed=None):
             i = next((i for i, a in enumerate(args[:-1]) if SHELL_SCRIPT_OPT.fullmatch(a)), None)
             if i is not None:
                 found += pushes(args[i + 1], where, svars | dict(a.split("=", 1) for a in assigned),
-                                committed)
+                                committed, events)
         elif cmd == "git":
             repo, i = where, 0
             while i < len(args) and args[i].startswith("-"):
                 if args[i] == "-C" and i + 1 < len(args):
                     repo = moved(args[i + 1])
                 i += 2 if args[i] in GIT_ARG_OPTS else 1
-            if args[i:i + 1] == ["commit"] and committed is not None:
+            sub = args[i] if i < len(args) else ""
+            if sub == "commit" and committed is not None:
                 committed.add(repo)
-            if args[i:i + 1] == ["push"]:
-                found.append((repo, BYPASS in assigned or svars.get("REVIEW_GATE") == "skip"))
+            if sub in MOVERS and events is not None:
+                events.append(("move", repo, sub))
+            if sub == "push":
+                bypass = BYPASS in assigned or svars.get("REVIEW_GATE") == "skip"
+                found.append((repo, bypass))
+                if events is not None:
+                    events.append(("push", repo, bypass))
         for ch in tok:
             if ch == "(":
                 subshells.append((where, dict(svars)))
@@ -428,15 +438,33 @@ def save_note(path, text):
         return False
 
 
+def moved_before_push(events):
+    """The first subcommand in MOVERS that runs before a push in the same repo, or None. A
+    push with the bypass is left to decide()."""
+    moves = {}
+    for kind, repo, extra in events:
+        top = git(repo, "rev-parse", "--show-toplevel", check=False)
+        if kind == "move":
+            moves.setdefault(top, extra)
+        elif top and top in moves and not extra:
+            return moves[top]
+    return None
+
+
 def check(data, tool="claude"):
     """(deny reason or None, notes) for the pushes in a Bash command."""
     try:
         command = data.get("tool_input", {}).get("command", "")
-        committed = set()
-        found = pushes(command, data.get("cwd") or os.getcwd(), committed=committed) \
-            if "push" in command else []
+        committed, events = set(), []
+        found = pushes(command, data.get("cwd") or os.getcwd(), committed=committed,
+                       events=events) if "push" in command else []
+        moved = moved_before_push(events)
     except Exception as e:
         return None, [f"review-gate failed, push not checked: {e!r}."]
+    if moved:
+        return (f"review-gate: this command runs `git {moved}` before `git push` in the same "
+                "repo, so the push can carry commits the gate can't see yet. Run the push as a "
+                "command of its own, after the rest has finished."), []
     notes, committed = [], {git(r, "rev-parse", "--show-toplevel", check=False) for r in committed}
     for repo, bypass in dict.fromkeys(found):
         try:
