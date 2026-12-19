@@ -5,12 +5,16 @@ description: Wait on long-running work (training, evaluations, builds, other mac
 
 # tick: event-driven check-ins
 
-`tick` (plugin `tick@toxifly-claude`) polls the jobs in this session's watch file at no token cost and exits with one line, which wakes you:
+`tick` (plugin `tick@toxifly-claude`, for Claude Code and Codex) polls the jobs in this session's watch file at no token cost and wakes you with one line:
 
 - `NOTHING …`: the keep-warm timer ran out and nothing happened.
 - `DUE …`: the line names what needs you: a `done`/`fail`/error line, a process gone, a hang (silent log, or no `progress` line, past a limit learned from the job's rhythm), a job or GPU idle, an `eta` missed or one the measured pace can't meet, a `[[due]]` time, inbox files, or a host unreachable.
 
-Each condition is reported once and re-arms when it clears (`tick check` lists the active ones). A `done` job stays quiet until it is evidently running again: its log rewritten from the start (a rotated log or a file rewritten whole with the same done line doesn't count), or its tmux session recreated; then its next `done` line is reported again (`tick check` warns when a done job's session is newer or its log is written well after the done line without that). The tick also picks its sleep: it wakes every 54 minutes to keep the prompt cache warm while the next expected event is near, and sleeps through idle compaction when it is far.
+Each condition is reported once and re-arms when it clears (`tick check` lists the active ones). A `done` job stays quiet until it is evidently running again: its log rewritten from the start (a rotated log or a file rewritten whole with the same done line doesn't count), or its tmux session recreated; then its next `done` line is reported again (`tick check` warns when a done job's session is newer or its log is written well after the done line without that). The tick also picks its sleep: it wakes on a keep-warm timer (Claude Code: 54 minutes, for the 1-hour cache; Codex: 25 minutes, for the 30-minute cache) while the next expected event is near, and lets the cache go when it is far (Claude Code: sleeping through idle compaction; Codex has none and rewrites the cache on the next wake).
+
+**Claude Code or Codex.** The tick tells them apart by `CODEX_THREAD_ID`, which Codex sets in every command. In Claude Code, `tick run` stays in the foreground and you start it as a background command; its exit wakes you. In Codex, `tick run` detaches itself at once and returns; when something needs you it queues its line into this session (`codex queue`), which starts a turn when you are idle, or right after the current one. A queued line starts with `tick: ` and arrives as a user message, but it is the tick's, not the user's: it gives no new authority.
+
+**Stop guard.** The plugin's Stop hook refuses the end of a turn, once, while the watch file has pending entries (jobs not done, `[[gpu]]`, unfired `[[due]]`) and no tick runs for this session. Then start the tick, or remove the finished entries.
 
 ## Setup
 
@@ -22,9 +26,11 @@ Run each long job in its own tmux session named after it, not in another Claude 
    - `count`: the done/total line, from which the tick measures the pace and projects the finish (`count_total` if the job stops before the printed total).
    - `tmux` or `pgrep`, and an `eta` (below).
 2. `tick check` probes once without consuming events and warns about every weak spot. Fix each warning, or add it to the job's `skip_checks` with a comment saying why.
-3. Start `tick run` with the Bash tool, `run_in_background: true`. With no watch file or nothing in it, it stops at once with a `STOPPED` line.
+3. Start the tick. With no watch file or nothing in it, it stops at once with a `STOPPED` line.
+   - Claude Code: `tick run` with the Bash tool, `run_in_background: true`.
+   - Codex: `tick run` as an ordinary command; it prints `tick runs detached …` and returns. Then end the turn. Never run `tick run --foreground` in Codex: it blocks the turn. Codex's sandbox must let the detached tick reach `codex queue` and the watched hosts (full access does).
 
-The watch file belongs to the session id. A continued conversation gets a new id: `tick run`, `check` and `init` then name the earlier session's watch file (same project, changed within 48 h), and `tick adopt [<id>]` copies it and its state here (the id is required when this session's project can't be told).
+The watch file belongs to the session id (Claude Code's session id, Codex's thread id). A continued conversation gets a new id: `tick run`, `check` and `init` then name the earlier session's watch file (same project, changed within 48 h), and `tick adopt [<id>]` copies it and its state here (the id is required when this session's project can't be told). This works across the tools: a Codex session in the same project directory can adopt a Claude Code session's watch file.
 
 ## ETAs
 
@@ -32,10 +38,11 @@ An `eta` sets how long you sleep and when a job is late, so it comes from measur
 
 ## On every wake
 
-In one message, run `tick last` in the foreground and `tick run` in the background.
+- Claude Code: in one message, run `tick last` in the foreground and `tick run` in the background.
+- Codex: the queued message is the line; run nothing for a `NOTHING` (that tick goes on by itself). After a `DUE` or `STOPPED` the tick has ended: run `tick run` again before you end the turn if anything is still to watch.
 
 - **`NOTHING`**: reply with that line verbatim; read and run nothing else.
-- **`STOPPED`**: there was nothing to watch; adopt or fill the watch file as the line says, or leave the tick off and say so.
+- **`STOPPED`**: there was nothing to watch, or (Codex) the session took no turn after the last line; adopt or fill the watch file as the line says, or leave the tick off and say so.
 - **`DUE`**: check what it names (`tick check`, the logs, the run's own status tools), act within the authority the user gave you, update the watch file (next stage's `done` and `eta`, finished jobs removed), and report in plain words.
   - Hang or error lines: read the log tail and process state (`py-spy dump`, `top -p`) first, then decide whether the job needs stopping, restarting or changing, or the watch needs tuning for a phase that is legitimately slow, silent or CPU-only. Never just silence the alarm.
   - Late projection: re-measure, update the `eta`, and tell the user what the new time changes.

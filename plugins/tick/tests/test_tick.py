@@ -1,4 +1,7 @@
-"""Run: python3 plugins/tick/tests/test_tick.py  (local probes only, ~15 s)."""
+"""Run: python3 plugins/tick/tests/test_tick.py  (local probes only, ~30 s). Covers both
+tools: the Claude Code tests set CLAUDE_CODE_SESSION_ID, the Codex ones CODEX_THREAD_ID and a
+fake `codex` (TICK_CODEX_BIN) that records each queued message."""
+import json
 import os
 import subprocess
 import sys
@@ -8,10 +11,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from claude_tick import cost  # noqa: E402
+from claude_tick import cli, cost  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp())
-ENV = {**os.environ, "CLAUDE_TICK_HOME": str(TMP / "state"), "CLAUDE_CODE_SESSION_ID": "test"}
+# A run inside a Codex session must not leak its thread into the Claude Code tests.
+ENV = {**{k: v for k, v in os.environ.items() if k not in ("CODEX_THREAD_ID", "CODEX_HOME", "TICK_TOOL")},
+       "CLAUDE_TICK_HOME": str(TMP / "state"), "CLAUDE_CODE_SESSION_ID": "test"}
 LOG = TMP / "run.log"
 WATCH = TMP / "state" / "test" / "watch.toml"
 
@@ -504,6 +509,190 @@ def test_adopt_needs_an_id_when_the_project_is_unknown():
     assert p.returncode == 2 and "project is unknown" in p.stdout, p.stdout
     p = tick_as("no-transcript", "adopt", "elsewhere-c", home=home)
     assert p.returncode == 0 and (state / "no-transcript" / "watch.toml").exists(), p.stderr
+
+# --- Codex CLI -----------------------------------------------------------------------
+
+CODEX_HOME = TMP / "codex-home"
+QUEUED = TMP / "queued.jsonl"
+FAKE_CODEX = TMP / "fake-codex"
+FAKE_CODEX.write_text(f"""#!{sys.executable}
+import json, os, sys
+a = sys.argv[1:]
+with open({str(QUEUED)!r}, "a") as f:
+    f.write(json.dumps({{"thread": a[a.index("--thread") + 1], "message": a[a.index("--message") + 1]}}) + "\\n")
+if os.environ.get("FAKE_TURN"):  # the session takes a turn: its rollout grows
+    with open(os.environ["FAKE_TURN"], "a") as f:
+        f.write("{{}}\\n")
+""")
+FAKE_CODEX.chmod(0o755)
+CENV = {**ENV, "CODEX_THREAD_ID": "cx", "CODEX_HOME": str(CODEX_HOME), "TICK_CODEX_BIN": str(FAKE_CODEX)}
+
+
+def codex_tick(thread, *args, env=None):
+    return subprocess.run([sys.executable, str(ROOT / "bin" / "tick"), *args],
+                          env={**CENV, "CODEX_THREAD_ID": thread, **(env or {})},
+                          capture_output=True, text=True, timeout=30)
+
+
+def codex_watch(thread, extra="", log=None):
+    w = TMP / "state" / thread / "watch.toml"
+    w.parent.mkdir(parents=True, exist_ok=True)
+    w.write_text(f'[settings]\npoll_s = 1\nkeep_warm_s = 2\n\n[[watch]]\nname = "job"\n'
+                 f'log = "{log or LOG}"\ndone = "STAGEDONE"\n{extra}\n')
+    return w
+
+
+def queued(thread, n, timeout=20):
+    """The first n messages queued into the thread, waiting for them."""
+    end = time.time() + timeout
+    while time.time() < end:
+        got = [json.loads(x) for x in QUEUED.read_text().splitlines()] if QUEUED.exists() else []
+        got = [g["message"] for g in got if g["thread"] == thread]
+        if len(got) >= n:
+            return got
+        time.sleep(0.2)
+    raise AssertionError(f"{thread}: {len(got)} of {n} messages queued: {got}")
+
+
+def rollout(thread, lines=""):
+    path = CODEX_HOME / "sessions" / "2026" / "12" / "19" / f"rollout-2026-12-19T10-00-00-{thread}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"type": "session_meta", "payload": {"cwd": "/work/proj-x"}}) + "\n" + lines)
+    return path
+
+
+def gone(thread, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end and cli.running_pid(TMP / "state" / thread):
+        time.sleep(0.2)
+    return cli.running_pid(TMP / "state" / thread) is None
+
+
+def test_codex_thread_id_wins_over_an_inherited_claude_session_id():
+    p = codex_tick("cx-id", "path")
+    assert p.stdout.strip() == str(TMP / "state" / "cx-id" / "watch.toml"), p.stdout
+    p = subprocess.run([sys.executable, str(ROOT / "bin" / "tick"), "path"],
+                       env={**ENV, "TICK_TOOL": "claude", "CODEX_THREAD_ID": "cx-id"},
+                       capture_output=True, text=True, timeout=30)
+    assert p.stdout.strip().endswith("/test/watch.toml"), p.stdout
+
+
+def test_codex_run_detaches_queues_nothing_and_goes_on_then_ends_on_due():
+    LOG.write_text("")
+    codex_watch("cx-run")
+    t = time.time()
+    p = codex_tick("cx-run", "run")
+    assert p.returncode == 0 and "detached" in p.stdout and time.time() - t < 5, (p.stdout, p.stderr)
+    first, second = queued("cx-run", 2)  # no rollout: the turn check is skipped
+    assert first.startswith("tick: NOTHING") and second.startswith("tick: NOTHING"), (first, second)
+    assert "not by the user" in first and cli.running_pid(TMP / "state" / "cx-run")
+    append_later("STAGEDONE 9", delay=0.1)
+    msgs = queued("cx-run", 3)
+    due = next(m for m in msgs if m.startswith("tick: DUE"))
+    assert "job done: STAGEDONE 9" in due, msgs
+    assert gone("cx-run"), "the tick goes on after a DUE"
+    assert codex_tick("cx-run", "last").stdout.startswith("DUE")
+
+
+def test_codex_tick_ends_when_the_session_takes_no_turn():
+    LOG.write_text("")
+    codex_watch("cx-closed")
+    rollout("cx-closed")
+    assert codex_tick("cx-closed", "run").returncode == 0
+    msgs = queued("cx-closed", 2)
+    assert msgs[0].startswith("tick: NOTHING") and msgs[1].startswith("tick: STOPPED") \
+        and "took no turn" in msgs[1], msgs
+    assert gone("cx-closed")
+    path = rollout("cx-live")  # a live session answers each line: the tick goes on
+    codex_watch("cx-live")
+    assert codex_tick("cx-live", "run", env={"FAKE_TURN": str(path)}).returncode == 0
+    assert all(m.startswith("tick: NOTHING") for m in queued("cx-live", 3)), queued("cx-live", 3)
+    assert codex_tick("cx-live", "run", "--foreground").stdout.startswith("NOTHING")  # stops it
+    assert gone("cx-live")
+
+
+def test_codex_run_with_nothing_to_watch_stops_in_the_foreground():
+    p = codex_tick("cx-none", "run")
+    assert p.returncode == 2 and p.stdout.startswith("STOPPED"), (p.returncode, p.stdout)
+
+
+def test_codex_sleep_policy_reads_the_rollout_and_never_compacts():
+    path = rollout("cx-cost", "\n".join(json.dumps(x) for x in (
+        {"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+        {"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "last_token_usage": {"input_tokens": 210_000, "cached_input_tokens": 200_000}}}})) + "\n")
+    os.environ["CODEX_HOME"] = str(CODEX_HOME)
+    try:
+        s = cost.read_session("cx-cost", "codex")
+    finally:
+        del os.environ["CODEX_HOME"]
+    assert (s.context, s.model, s.tool) == (210_000, "gpt-6.3-astra", "codex"), s
+    assert cost.idle_compaction_threshold("codex") is None
+    p = cost.plan(s, 3 * 3600, cli.CODEX_KEEP_WARM_S, cli.CODEX_QUIET_WAKE, idle_threshold=None)
+    assert p.cold_kind == "cold" and p.cold_cost == 1.25 * 210_000 and p.wakes == 7, p
+    assert p.keep_warm  # 7 x (0.05 x 210k + 1k) = 80k <= 262k
+    assert not cost.plan(s, 24 * 3600, cli.CODEX_KEEP_WARM_S, cli.CODEX_QUIET_WAKE,
+                         idle_threshold=None).keep_warm  # 57 x 11.5k > 262k
+    w = codex_watch("cx-cost")
+    assert cli.load_cfg(w.parent, "codex")["settings"]["keep_warm_s"] == 2  # the file's own value
+    w.write_text(f'[[watch]]\nname = "job"\nlog = "{LOG}"\n')
+    assert cli.load_cfg(w.parent, "codex")["settings"]["keep_warm_s"] == cli.CODEX_KEEP_WARM_S
+    assert cli.load_cfg(w.parent, "claude")["settings"]["keep_warm_s"] == 3240
+    assert cli.project_of("cx-cost") is None  # CODEX_HOME unset again: no rollout found
+
+
+def test_a_codex_session_adopts_a_claude_sessions_watch_file():
+    home = TMP / "home3"
+    (home / ".claude" / "projects" / "-work-proj-x").mkdir(parents=True)
+    (home / ".claude" / "projects" / "-work-proj-x" / "claude-x.jsonl").write_text("")
+    (TMP / "state" / "claude-x").mkdir(parents=True)
+    (TMP / "state" / "claude-x" / "watch.toml").write_text(f'[[watch]]\nname = "x"\nlog = "{LOG}"\n')
+    rollout("cx-adopt")
+    p = codex_tick("cx-adopt", "adopt", env={"HOME": str(home)})
+    assert p.returncode == 0 and "claude-x" in p.stdout, (p.stdout, p.stderr)
+
+
+def stop_hook(session, codex=False, **extra):
+    data = {"session_id": session, "hook_event_name": "Stop", "stop_hook_active": False,
+            "transcript_path": f"/x/rollout-1-{session}.jsonl" if codex else f"/x/{session}.jsonl",
+            **({"turn_id": "t"} if codex else {}), **extra}
+    p = subprocess.run([sys.executable, str(ROOT / "bin" / "tick"), "hook"], input=json.dumps(data),
+                       env={k: v for k, v in ENV.items() if k != "CLAUDE_CODE_SESSION_ID"},
+                       capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0 and not p.stderr, p.stderr
+    return json.loads(p.stdout) if p.stdout.strip() else None
+
+
+def test_stop_guard_refuses_once_while_watches_are_pending_and_no_tick_runs():
+    assert stop_hook("guard-none") is None  # no watch file: nothing to guard
+    LOG.write_text("")
+    w = codex_watch("guard")
+    w.write_text(w.read_text().replace("keep_warm_s = 2", "keep_warm_s = 60"))
+    out = stop_hook("guard")
+    assert out["decision"] == "block" and "job" in out["reason"] \
+        and "run_in_background" in out["reason"], out
+    assert "detaches" in stop_hook("guard", codex=True)["reason"]
+    assert stop_hook("guard", stop_hook_active=True) is None  # never twice in a turn
+    assert stop_hook("guard", hook_event_name="SubagentStop") is None
+    runner = subprocess.Popen([sys.executable, str(ROOT / "bin" / "tick"), "run"],
+                              env={**ENV, "CLAUDE_CODE_SESSION_ID": "guard"}, stdout=subprocess.PIPE)
+    try:
+        end = time.time() + 10
+        while not cli.running_pid(TMP / "state" / "guard") and time.time() < end:
+            time.sleep(0.1)
+        assert stop_hook("guard") is None  # a tick runs
+    finally:
+        runner.kill()
+        runner.wait()
+    assert stop_hook("guard")["decision"] == "block"  # it ended: refused again
+    st = TMP / "state" / "guard" / "state.json"
+    s = json.loads(st.read_text())
+    s["jobs"][next(iter(s["jobs"]))]["done"] = ["STAGEDONE"]
+    st.write_text(json.dumps(s))
+    assert stop_hook("guard") is None  # everything finished: the turn may end
+    (TMP / "state" / "guard" / "watch.toml").write_text("not toml [")
+    assert stop_hook("guard") is None  # a broken watch file never traps the session
+
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):

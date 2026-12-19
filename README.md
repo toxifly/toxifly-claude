@@ -1,12 +1,15 @@
 # toxifly-claude
 
-Claude Code plugins, as a plugin marketplace:
+Plugins for Claude Code and Codex CLI, as a plugin marketplace (every plugin serves both;
+see `AGENTS.md`):
 
 - **tick**: event-driven check-ins for long-running sessions. One background command polls
   jobs with a small stdlib Python probe, locally or over ssh (no tokens), and wakes the
   session with a single line: `NOTHING …` on the keep-warm timer, `DUE …` when a job
   finished, failed, crashed, went silent, left a GPU idle, ran past its ETA, or a planned
-  event came up. Routine: `plugins/tick/skills/tick/SKILL.md`.
+  event came up. In Codex, `tick run` detaches and queues its line into the session with
+  `codex queue`. A Stop hook (both tools) refuses the end of a turn while the watch file has
+  pending entries and no tick runs. Routine: `plugins/tick/skills/tick/SKILL.md`.
 - **review-gate**: holds Claude's `git push` until the code added since the last review has
   been through `/simplify` and `/code-review --fix`. See below.
 
@@ -22,6 +25,16 @@ terminals. Claude Code checks for updates during interactive sessions; a new ver
 in the next session or after `/reload-plugins`. tick needs Python 3.11+ (tomllib) here,
 `python3` on watched hosts, and `ssh` aliases with `BatchMode` access for them.
 
+Codex CLI reads the same marketplace (`.claude-plugin/marketplace.json`) and each plugin's
+`.codex-plugin/plugin.json`:
+
+    codex plugin marketplace add toxifly/toxifly-claude
+    codex plugin add tick@toxifly-claude
+
+Plugin hooks run only after they are trusted with `/hooks` in Codex. tick's commands are
+not put on PATH by Codex: use the `~/.local/bin/tick` shim from `install.sh`, or the
+plugin's `bin/tick`.
+
 ## Keep warm or sleep
 
 `plugins/tick/claude_tick/cost.py` compares, in base-input-token units (1-hour cache write
@@ -36,6 +49,13 @@ Post-compaction context depends on size: measured medians of 43k below 150k,
 48k at 150-200k and ~80k above (the session's own history is used above 200k);
 the summary is ~7k output tokens. The quiet-wake cost defaults to 7k (`quiet_wake_tokens`). At ~225k context on Opus
 5.5 keeping warm wins below about 9 hours of quiet; on Fable 5.2, about 13.
+
+Codex: the default cache on GPT-5.6 and later lives at least 30 minutes, a write costs
+1.25x and a read 0.1x (0.05x on GPT-6.x Astra, Sol and Terra), and there is no idle
+compaction, so letting it go costs `1.25 x context`. The keep-warm wake comes every 25
+minutes and costs one request: the queued line and the line back (measured ~140 new input
+and ~50 output tokens; the default allows 1k). At 210k context on GPT-6.3 Astra keeping
+warm wins below about 10 hours of quiet.
 
 ## review-gate
 

@@ -1,0 +1,9 @@
+{
+  "name": "tick",
+  "version": "0.2.0",
+  "description": "Wait on long-running jobs without polling: a detached probe queues one line into the session when something needs it",
+  "author": {"name": "Adrian"},
+  "license": "MIT",
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json"
+}

@@ -1,17 +1,19 @@
 """Keep the prompt cache warm, or let it go and wake cold?
 
 All costs are in base-input-token units (1 = one uncached input token).
-A 1-hour cache write costs 2, output costs 5, a cache read costs the model's
+A cache write costs the tool's write ratio (Claude's 1-hour cache 2, Codex's default
+30-minute cache on GPT-5.6 and later 1.25), output costs 5, a cache read costs the model's
 read ratio. Subscription usage is assumed to scale the same way.
 """
-import glob
 import json
 import math
 import os
 import statistics
 from dataclasses import dataclass
 
-CACHE_WRITE_1H = 2.0
+from . import agent
+
+CACHE_WRITE = {agent.CLAUDE: 2.0, agent.CODEX: 1.25}
 OUTPUT = 5.0
 CACHE_READ = {
     "claude-fable-5-2": 0.025,
@@ -20,6 +22,11 @@ CACHE_READ = {
     "claude-mythos-5-1": 0.025,
     "claude-opus-5-5": 0.05,
     "claude-sonnet-5-5": 0.05,
+    "gpt-6.3-astra": 0.05,
+    "gpt-6.2-astra": 0.05,
+    "gpt-6.2-sol": 0.05,
+    "gpt-6.1-sol": 0.05,
+    "gpt-6.1-terra": 0.05,
 }
 DEFAULT_CACHE_READ = 0.1
 # Measured over this machine's transcripts (Dec 2026, 1,373 compactions): the first
@@ -40,11 +47,7 @@ class Session:
     model: str
     post_compact: int
     summary_out: int
-
-
-def transcript_path(session_id):
-    hits = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{session_id}.jsonl"))
-    return max(hits, key=os.path.getmtime) if hits else None
+    tool: str = agent.CLAUDE
 
 
 def _usage_total(u):
@@ -52,8 +55,10 @@ def _usage_total(u):
             + u.get("cache_creation_input_tokens", 0))
 
 
-def read_session(session_id):
-    path = transcript_path(session_id)
+def read_session(session_id, which=agent.CLAUDE):
+    if which == agent.CODEX:
+        return read_codex_session(session_id)
+    path = agent.transcript_path(session_id, agent.CLAUDE)
     context, model = 0, ""
     post, summaries, pending = [], [], False
     if path:
@@ -90,6 +95,30 @@ def read_session(session_id):
     )
 
 
+def read_codex_session(session_id):
+    """Context size and model from a Codex rollout: the last request's input tokens (cached
+    ones included) and the last turn's model. Codex compacts only when a turn fills the
+    context, never while idle, so the compaction fields keep their defaults."""
+    context, model = 0, ""
+    path = agent.transcript_path(session_id, agent.CODEX)
+    if path:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if '"token_count"' not in line and '"turn_context"' not in line:
+                    continue
+                try:
+                    p = json.loads(line).get("payload") or {}
+                except ValueError:
+                    continue
+                if p.get("type") == "token_count":
+                    last = (p.get("info") or {}).get("last_token_usage") or {}
+                    context = last.get("input_tokens") or context
+                elif "model" in p:
+                    model = p["model"]
+    return Session(context=context, model=model, post_compact=DEFAULT_POST_COMPACT,
+                   summary_out=DEFAULT_SUMMARY_OUT, tool=agent.CODEX)
+
+
 def post_compact_estimate(context, measured):
     """Small contexts compact small; the session's own history counts only at full size."""
     for below, size in POST_COMPACT_BY_SIZE:
@@ -98,8 +127,11 @@ def post_compact_estimate(context, measured):
     return int(statistics.median(measured)) if measured else DEFAULT_POST_COMPACT
 
 
-def idle_compaction_threshold():
-    """Token threshold for Claude Code's idle compaction, or None when it is off."""
+def idle_compaction_threshold(which=agent.CLAUDE):
+    """Token threshold for Claude Code's idle compaction, or None when it is off. Codex
+    has no idle compaction."""
+    if which == agent.CODEX:
+        return None
     try:
         with open(os.path.expanduser("~/.claude/settings.json")) as f:
             settings = json.load(f)
@@ -140,16 +172,17 @@ def plan(session, wait_s, keep_warm_s, quiet_wake=DEFAULT_QUIET_WAKE,
     the whole context. bias > 1 favours keeping warm (compaction loses detail).
     """
     r = CACHE_READ.get(session.model, DEFAULT_CACHE_READ)
+    w = CACHE_WRITE[session.tool]
     c = session.context
     wakes = max(0, math.ceil(wait_s / keep_warm_s) - 1)
     if not c:
         return Plan(keep_warm=True, wakes=wakes, warm_cost=0, cold_cost=0, cold_kind="no transcript")
     warm = wakes * (r * c + quiet_wake)
     if idle_threshold is not None and c >= idle_threshold:
-        cold = r * c + OUTPUT * session.summary_out + CACHE_WRITE_1H * session.post_compact
+        cold = r * c + OUTPUT * session.summary_out + w * session.post_compact
         kind = "compact"
     else:
-        cold = CACHE_WRITE_1H * c
+        cold = w * c
         kind = "cold"
     return Plan(keep_warm=warm <= cold * bias, wakes=wakes, warm_cost=warm,
                 cold_cost=cold, cold_kind=kind)

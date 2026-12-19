@@ -1,12 +1,15 @@
-"""claude-tick: a background waiter that wakes a Claude Code session with one line.
+"""claude-tick: a background waiter that wakes a Claude Code or Codex session with one line.
 
-  tick run     poll until something needs the session, then print one line and exit
+  tick run     poll until something needs the session, then print one line and exit; in
+               Codex it detaches and queues its line into the session (`--foreground` not)
   tick last    print the line of the last finished run
   tick check   one poll on a copy of the state, full detail (consumes nothing)
   tick plan    the keep-warm vs sleep decision with its numbers
   tick init    create the watch file for this session and print its path
   tick adopt [ID]  copy the watch file (and state) of an earlier session, by default the
                most recent one of the same project, e.g. after the conversation was continued
+  tick hook    the stop guard (a Stop hook): refuse the end of a turn while the watch file
+               has active watches and no tick runs for this session
 """
 import argparse
 import copy
@@ -20,12 +23,17 @@ import tomllib
 from collections import defaultdict
 from pathlib import Path
 
-from . import cost, probe
+from . import agent, cost, probe
 from .watch import DEFAULTS, Evaluator, hhmm, pace_text, patterns, span, wid
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "examples" / "watch.toml"
 SIBLING_H = 48
+# Codex's default prompt cache on GPT-5.6 and later lives at least 30 minutes; a quiet
+# wake there is one request (the queued line in, the line back out): measured ~140 new
+# input and ~50 output tokens at low effort, so 1k leaves room for reasoning.
+CODEX_KEEP_WARM_S = 1500
+CODEX_QUIET_WAKE = 1000
 
 
 def state_root():
@@ -39,9 +47,8 @@ def state_dir(session):
 
 
 def project_of(session):
-    """The project directory of a session's transcript, None when there is none."""
-    path = cost.transcript_path(session)
-    return Path(path).parent.name if path else None
+    """The project of a session's transcript (Claude's or Codex's), None when there is none."""
+    return agent.project_key(agent.transcript_path(session))
 
 
 def siblings(session):
@@ -74,6 +81,14 @@ def sibling_help(session):
             f"`tick adopt <id>` copies the one that belongs here")
 
 
+def pending(cfg, st):
+    """Names of what is still to come: watches not done, GPU rules, unfired [[due]]s."""
+    fired, jobs = st.get("fired", {}), st.get("jobs", {})
+    return ([w["name"] for w in cfg.get("watch", []) if not jobs.get(wid(w), {}).get("done")]
+            + [f"gpu {host_of(g)}" for g in cfg.get("gpu", [])]
+            + [d["what"] for d in cfg.get("due", []) if f"{d['at']}|{d['what']}" not in fired])
+
+
 def watched(cfg, st):
     """True when the watch file has something to wait for."""
     fired = st.get("fired", {})
@@ -103,10 +118,12 @@ def cmd_adopt(sd, session, source):
           f"and stop the old session's tick if it still runs")
 
 
-def load_cfg(sd):
+def load_cfg(sd, which=None):
     with open(sd / "watch.toml", "rb") as f:
         cfg = tomllib.load(f)
-    cfg["settings"] = {**DEFAULTS, **cfg.get("settings", {})}
+    tool_defaults = ({"keep_warm_s": CODEX_KEEP_WARM_S, "quiet_wake_tokens": CODEX_QUIET_WAKE}
+                     if (which or agent.tool()) == agent.CODEX else {})
+    cfg["settings"] = {**DEFAULTS, **tool_defaults, **cfg.get("settings", {})}
     if any("name" not in w for w in cfg.get("watch", [])):
         raise ValueError("every [[watch]] needs a name")
     return cfg
@@ -177,23 +194,34 @@ def decide(cfg, st, session, now):
     t, what = Evaluator(cfg, st, now).next_expected()
     max_sleep = s["max_sleep_h"] * 3600
     wait = min(t - now, max_sleep) if t else max_sleep
-    p = cost.plan(cost.read_session(session), wait, s["keep_warm_s"], s["quiet_wake_tokens"],
-                  cost.idle_compaction_threshold(), s["keep_warm_bias"])
+    which = agent.tool()
+    p = cost.plan(cost.read_session(session, which), wait, s["keep_warm_s"], s["quiet_wake_tokens"],
+                  cost.idle_compaction_threshold(which), s["keep_warm_bias"])
     cap = s["keep_warm_s"] if p.keep_warm or wait <= s["keep_warm_s"] else wait
     nxt = f"next {hhmm(t)} {what} ({span(t - now)})" if t else "nothing expected"
     return cap, p, nxt
 
 
-def stop_previous(sd):
-    """Stop this session's earlier `tick run`, however it was launched."""
+def running_pid(sd):
+    """The pid of this session's `tick run` when it still runs (any version's copy)."""
     try:
         pid = int((sd / "tick.pid").read_text())
         argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0")
-        if pid != os.getpid() and "run" in argv and any(
-                Path(a).name in ("tick", "tick.py") for a in argv[:2]):  # any version's copy
-            os.kill(pid, signal.SIGTERM)
     except (OSError, ValueError):
-        pass
+        return None
+    if "run" in argv and any(Path(a).name in ("tick", "tick.py") for a in argv[:2]):
+        return pid
+    return None
+
+
+def stop_previous(sd):
+    """Stop this session's earlier `tick run`, however it was launched."""
+    pid = running_pid(sd)
+    if pid and pid != os.getpid():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
     (sd / "tick.pid").write_text(str(os.getpid()))
 
 
@@ -201,7 +229,7 @@ def finish(sd, line):
     (sd / "last").write_text(line + "\n")
     with open(sd / "history.log", "a") as f:
         f.write(line + "\n")
-    print(line)
+    return line
 
 
 def status_line(status):
@@ -213,16 +241,53 @@ NOTHING_TO_WATCH = "the watch file has no [[watch]], [[gpu]] or pending [[due]] 
 
 def stopped(sd, msg):
     """`tick run` with nothing to wait for: say so at once instead of sleeping."""
-    finish(sd, f"STOPPED {hhmm(time.time())} | {msg}")
+    print(finish(sd, f"STOPPED {hhmm(time.time())} | {msg}"))
     sys.exit(2)
 
 
-def cmd_run(sd, session):
+def cmd_run(sd, session, foreground=False):
+    if agent.tool() == agent.CODEX and not foreground:
+        return cmd_run_codex(sd, session)
+    line = run_once(sd, session)
+    print(line)
+    if line.startswith("STOPPED"):
+        sys.exit(2)
+
+
+def cmd_run_codex(sd, session):
+    """Codex can't wake on a background command's exit: detach, and queue each line into the
+    session. After a NOTHING the tick goes on by itself, so a keep-warm wake costs one short
+    reply; after a DUE or STOPPED it ends and the session restarts it. When the session took
+    no turn since the last queued line (closed), it queues a STOPPED line and ends."""
+    if not watched(load_cfg(sd), load_state(sd)):
+        stopped(sd, NOTHING_TO_WATCH.format(sd / "watch.toml"))
+    log = sd / "tick.log"
+    if not agent.detach(log):
+        print(f"tick runs detached for Codex session {session}: it queues its line into this "
+              f"session when something needs you (log {log}). End the turn.")
+        return
+    try:
+        transcript, mark = agent.transcript_path(session, agent.CODEX), None
+        while True:
+            line = run_once(sd, session)
+            if line.startswith("NOTHING") and mark is not None and agent.size(transcript) == mark:
+                line = finish(sd, f"STOPPED {hhmm(time.time())} | the session took no turn since "
+                                  f"the last queued line (closed?); the tick ended")
+            print(line, flush=True)
+            mark = agent.size(transcript)
+            if not agent.queue(session, line) or not line.startswith("NOTHING"):
+                break
+    finally:
+        os._exit(0)
+
+
+def run_once(sd, session):
+    """Poll until something needs the session; returns the line (also kept in `last`)."""
     stop_previous(sd)
     st, t0 = load_state(sd), time.time()
     cfg = load_cfg(sd)
     if not watched(cfg, st):
-        stopped(sd, NOTHING_TO_WATCH.format(sd / "watch.toml"))
+        return finish(sd, f"STOPPED {hhmm(t0)} | {NOTHING_TO_WATCH.format(sd / 'watch.toml')}")
     prune(cfg, st)
     cap, p, nxt = decide(cfg, st, session, t0)
     soft, soft_since = [], None
@@ -231,10 +296,9 @@ def cmd_run(sd, session):
         try:
             cfg = load_cfg(sd)
         except (OSError, ValueError) as e:
-            finish(sd, f"DUE {hhmm(now)} | watch.toml unreadable: {e}")
-            return
+            return finish(sd, f"DUE {hhmm(now)} | watch.toml unreadable: {e}")
         if not watched(cfg, st):
-            stopped(sd, NOTHING_TO_WATCH.format(sd / "watch.toml"))
+            return finish(sd, f"STOPPED {hhmm(now)} | {NOTHING_TO_WATCH.format(sd / 'watch.toml')}")
         ev, status = poll(cfg, st, now)
         save_state(sd, st)
         if ev.soft:
@@ -242,12 +306,10 @@ def cmd_run(sd, session):
             soft_since = soft_since or now
         timed_out = now - t0 >= cap
         if ev.events or (soft and (now - soft_since >= cfg["settings"]["settle_s"] or timed_out)):
-            finish(sd, " | ".join([f"DUE {hhmm(now)}", *ev.events, *soft]))
-            return
+            return finish(sd, " | ".join([f"DUE {hhmm(now)}", *ev.events, *soft]))
         if timed_out:
             parts = [status_line(status), nxt, p.summary()]
-            finish(sd, " | ".join([f"NOTHING {hhmm(now)}", *filter(None, parts)]))
-            return
+            return finish(sd, " | ".join([f"NOTHING {hhmm(now)}", *filter(None, parts)]))
         time.sleep(max(1, min(cfg["settings"]["poll_s"], cap - (now - t0))))
 
 
@@ -299,15 +361,53 @@ def cmd_check(sd, session):
     print(f"  {nxt} | {p.summary()} | sleep cap {span(cap)}")
 
 
+def start_hint(which):
+    if which == agent.CODEX:
+        return "run `tick run` (it detaches itself and queues its line into this session)"
+    return "start `tick run` with the Bash tool, run_in_background: true"
+
+
+def cmd_hook():
+    """Stop hook for Claude Code and Codex (both send session_id and stop_hook_active on
+    stdin and take {"decision": "block", "reason": ...} as "continue with this prompt").
+    Refuses the end of a turn once when the watch file has something pending and no tick
+    runs for the session; silent otherwise, and on any error."""
+    try:
+        data = json.load(sys.stdin)
+        session = data.get("session_id")
+        if data.get("hook_event_name") != "Stop" or data.get("stop_hook_active") or not session:
+            return
+        sd = state_root() / session
+        which = agent.CODEX if Path(data.get("transcript_path") or "").name.startswith(
+            "rollout-") else agent.CLAUDE
+        if not (sd / "watch.toml").is_file() or running_pid(sd):
+            return
+        todo = pending(load_cfg(sd, which), load_state(sd))
+    except Exception:  # a broken hook must never trap the session
+        return
+    if todo:
+        print(json.dumps({"decision": "block", "reason": (
+            f"tick stop guard: the watch file {sd / 'watch.toml'} has pending entries "
+            f"({', '.join(todo[:5])}) but no tick runs for this session, so nothing will wake "
+            f"you when they finish. {start_hint(which).capitalize()}; or, if nothing needs "
+            f"watching any more, remove the finished entries from the watch file. Then end "
+            f"the turn.")}))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tick", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["run", "last", "check", "plan", "init", "path", "adopt"])
+    ap.add_argument("command", choices=["run", "last", "check", "plan", "init", "path", "adopt",
+                                        "hook"])
     ap.add_argument("source", nargs="?", help="for adopt: the session id to copy from")
-    ap.add_argument("--session", default=os.environ.get("CLAUDE_CODE_SESSION_ID"))
+    ap.add_argument("--session", default=agent.session_id())
+    ap.add_argument("--foreground", action="store_true",
+                    help="for run in Codex: stay in the foreground and print the line")
     a = ap.parse_args(argv)
+    if a.command == "hook":
+        return cmd_hook()
     if not a.session:
-        sys.exit("no session id: run inside a Claude Code session or pass --session")
+        sys.exit("no session id: run inside a Claude Code or Codex session or pass --session")
     sd = state_dir(a.session)
     watch = sd / "watch.toml"
     if a.command == "adopt":
@@ -329,7 +429,7 @@ def main(argv=None):
             stopped(sd, msg)
         sys.exit(msg)
     elif a.command == "run":
-        cmd_run(sd, a.session)
+        cmd_run(sd, a.session, a.foreground)
     elif a.command == "check":
         cmd_check(sd, a.session)
     else:
