@@ -129,12 +129,29 @@ def marked_by_attributes(repo, paths):
     return {out[i] for i in range(0, len(out) - 2, 3) if out[i + 2] in ("set", "true")}
 
 
-def plan(repo, pending=False):
+def is_commit(repo, rev):
+    return git(repo, "rev-parse", "-q", "--verify", f"{rev}^{{commit}}", check=False)
+
+
+def empty_tree(repo):
+    return git(repo, "hash-object", "-t", "tree", "/dev/null")
+
+
+def code_lines(repo, lines, cfg):
+    """{path: lines} that count as code: changed, not skipped by config or attributes."""
+    code = {p: n for p, n in lines.items() if n and not matches(p, cfg["skip"])}
+    for p in marked_by_attributes(repo, list(code)) if code else ():
+        del code[p]
+    return code
+
+
+def plan(repo, committed=()):
     """Commits and per-file changed lines (summed over commits) the next push would carry
-    unreviewed. With `pending`, the push comes after a `git commit` in the same command, so
-    the uncommitted changes (tracked and untracked) count too: at hook time they aren't
-    committed yet."""
+    unreviewed. If the repo's top level is in `committed`, the push comes after a
+    `git commit` in the same command, so the uncommitted changes (tracked and untracked)
+    count too: at hook time they aren't committed yet."""
     repo = git(repo, "rev-parse", "--show-toplevel")
+    pending = repo in committed
     upstream = git(repo, "rev-parse", "--abbrev-ref", "@{upstream}", check=False)
     others = ([f"--exclude={upstream}"] if upstream else []) + ["--exclude=*/HEAD", "--remotes"]
     reviewed = git(repo, "log", "--format=%H", f"--grep=^{TRAILER}$", "HEAD", "--not",
@@ -149,9 +166,7 @@ def plan(repo, pending=False):
         commits = [["(uncommitted)"]] + commits
         rng = rng if len(commits) > 1 else f"{git(repo, 'rev-parse', '--short=12', 'HEAD')}..HEAD"
     cfg, warning = config(repo)
-    code = {p: n for p, n in lines.items() if n and not matches(p, cfg["skip"])}
-    for p in marked_by_attributes(repo, list(code)) if code else ():
-        del code[p]
+    code = code_lines(repo, lines, cfg)
     return {"commits": commits, "code": code, "lines": sum(code.values()),
             "sensitive": sorted(p for p in code if matches(p, cfg["sensitive"])),
             "min_lines": cfg["min_lines"], "range": rng, "pending": pending,
@@ -161,8 +176,7 @@ def plan(repo, pending=False):
 
 def uncommitted(repo):
     """{path: changed lines} of tracked changes against HEAD and of untracked files."""
-    base = "HEAD" if git(repo, "rev-parse", "-q", "--verify", "HEAD", check=False) else \
-        git(repo, "hash-object", "-t", "tree", "/dev/null")
+    base = "HEAD" if is_commit(repo, "HEAD") else empty_tree(repo)
     lines = {}
     for entry in git(repo, "diff", "--numstat", "--no-renames", base).splitlines():
         added, deleted, path = entry.split("\t", 2)
@@ -203,7 +217,7 @@ def review_range(repo, commits):
         return "HEAD"
     if len(commits[-1]) > 1:
         return f"{commits[-1][1][:12]}..HEAD"
-    return f"{git(repo, 'hash-object', '-t', 'tree', '/dev/null')}..HEAD"
+    return f"{empty_tree(repo)}..HEAD"
 
 
 def decide(p, bypass=False, tool="claude"):
@@ -424,7 +438,7 @@ def check(data, tool="claude"):
     notes, committed = [], {git(r, "rev-parse", "--show-toplevel", check=False) for r in committed}
     for repo, bypass in dict.fromkeys(found):
         try:
-            p = plan(repo, git(repo, "rev-parse", "--show-toplevel", check=False) in committed)
+            p = plan(repo, committed)
         except RuntimeError:
             continue  # not a repo
         except Exception as e:
@@ -477,7 +491,7 @@ def base_commit(repo, base=None):
     default branch."""
     if base is None:
         base = next((r for r in ("origin/HEAD", "origin/main", "origin/master")
-                     if git(repo, "rev-parse", "-q", "--verify", f"{r}^{{commit}}", check=False)),
+                     if is_commit(repo, r)),
                     None)
         if base is None:
             raise RuntimeError("no origin/HEAD, origin/main or origin/master: name the base")
@@ -499,8 +513,7 @@ def review_log(repo, base):
         reviews.append({"commit": sha, "by": by.split(",")[0].strip() or "claude",
                         "covers": covers.split(",")[0].strip() or None})
     for r in reviews:
-        if r["covers"] and git(repo, "rev-parse", "-q", "--verify", f"{r['covers']}^{{commit}}",
-                               check=False):
+        if r["covers"] and is_commit(repo, r["covers"]):
             stop = [r["covers"]]
         elif r["covers"]:  # its base is gone (a rebase): count it as covering since base
             stop = [base]
@@ -519,8 +532,7 @@ def cross_todo(repo, base):
     done = {c for r in reviews if r["by"] == "claude" or r["covers"] for c in r["covered"]}
     commits, lines, per_commit = changes(repo, ["HEAD", "--not", base])
     cfg, _ = config(repo)
-    code = {p for p, n in lines.items() if n and not matches(p, cfg["skip"])}
-    code -= marked_by_attributes(repo, list(code)) if code else set()
+    code = code_lines(repo, lines, cfg)
     todo = [c[0] for c in reversed(commits)
             if c[0] not in done and any(p in code for p in per_commit.get(c[0], {}))]
     return reviews, todo
