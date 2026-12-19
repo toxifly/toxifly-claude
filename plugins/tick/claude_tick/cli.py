@@ -9,7 +9,8 @@
   tick adopt [ID]  copy the watch file (and state) of an earlier session, by default the
                most recent one of the same project, e.g. after the conversation was continued
   tick hook    the stop guard (a Stop hook): refuse the end of a turn while the watch file
-               has active watches and no tick runs for this session
+               has pending entries and the session's tick ended without being turned off
+  tick off     stop this session's tick on purpose (the stop guard then stays quiet)
 """
 import argparse
 import copy
@@ -81,11 +82,16 @@ def sibling_help(session):
             f"`tick adopt <id>` copies the one that belongs here")
 
 
+GUARD_H = 24
+
+
 def pending(cfg, st):
-    """Names of what is still to come: watches not done, GPU rules, unfired [[due]]s."""
-    fired, jobs = st.get("fired", {}), st.get("jobs", {})
-    return ([w["name"] for w in cfg.get("watch", []) if not jobs.get(wid(w), {}).get("done")]
-            + [f"gpu {host_of(g)}" for g in cfg.get("gpu", [])]
+    """Names of what is still to come: watches neither done nor with their process gone,
+    and unfired [[due]]s. A [[gpu]] rule alone never ends, so it doesn't count."""
+    fired, jobs, latched = st.get("fired", {}), st.get("jobs", {}), set(st.get("latched", []))
+    ended = lambda w: jobs.get(wid(w), {}).get("done") or any(
+        f"{k}:{w['name']}" in latched for k in ("tmux", "pgrep"))
+    return ([w["name"] for w in cfg.get("watch", []) if not ended(w)]
             + [d["what"] for d in cfg.get("due", []) if f"{d['at']}|{d['what']}" not in fired])
 
 
@@ -261,21 +267,37 @@ def cmd_run_codex(sd, session):
     no turn since the last queued line (closed), it queues a STOPPED line and ends."""
     if not watched(load_cfg(sd), load_state(sd)):
         stopped(sd, NOTHING_TO_WATCH.format(sd / "watch.toml"))
+    transcript = agent.transcript_path(session, agent.CODEX)
+    problem = agent.preflight() or (not transcript and (
+        f"no rollout for thread {session} under {agent.codex_home()}, so the tick can't tell "
+        f"whether the session takes its lines"))
     log = sd / "tick.log"
-    if not agent.detach(log):
-        print(f"tick runs detached for Codex session {session}: it queues its line into this "
-              f"session when something needs you (log {log}). End the turn.")
-        return
+    problem = problem or agent.detach(log, lambda: stop_previous(sd))
+    if problem == "child":
+        codex_loop(sd, session, transcript)
+    if problem:
+        sys.exit(f"tick run failed: {problem}")
+    print(f"tick runs detached for Codex session {session}: it queues its line into this "
+          f"session when something needs you (log {log}). End the turn.")
+
+
+def codex_loop(sd, session, transcript):
+    """The detached tick: queue each line; go on after a NOTHING the session answered."""
     try:
-        transcript, mark = agent.transcript_path(session, agent.CODEX), None
+        mark = None
         while True:
             line = run_once(sd, session)
-            if line.startswith("NOTHING") and mark is not None and agent.size(transcript) == mark:
+            if line.startswith("NOTHING") and mark is not None and agent.size(transcript) <= mark:
                 line = finish(sd, f"STOPPED {hhmm(time.time())} | the session took no turn since "
                                   f"the last queued line (closed?); the tick ended")
             print(line, flush=True)
             mark = agent.size(transcript)
-            if not agent.queue(session, line) or not line.startswith("NOTHING"):
+            err = agent.queue(session, line)
+            if err:  # nothing can wake the session now; the stop guard tells it next turn
+                finish(sd, f"DUE {hhmm(time.time())} | the tick ended: could not queue "
+                           f"`{line[:80]}`: {err}")
+                break
+            if not line.startswith("NOTHING"):
                 break
     finally:
         os._exit(0)
@@ -380,7 +402,13 @@ def cmd_hook():
         sd = state_root() / session
         which = agent.CODEX if Path(data.get("transcript_path") or "").name.startswith(
             "rollout-") else agent.CLAUDE
-        if not (sd / "watch.toml").is_file() or running_pid(sd):
+        watch, last = sd / "watch.toml", sd / "last"
+        # Only a session whose tick ran lately and wasn't turned off (STOPPED): a fresh
+        # template, an old watch file or a deliberate stop never holds a turn.
+        if (not watch.is_file() or not last.is_file() or running_pid(sd)
+                or time.time() - last.stat().st_mtime > GUARD_H * 3600
+                or last.read_text().startswith("STOPPED")
+                or watch.read_text() == TEMPLATE.read_text()):
             return
         todo = pending(load_cfg(sd, which), load_state(sd))
     except Exception:  # a broken hook must never trap the session
@@ -389,16 +417,16 @@ def cmd_hook():
         print(json.dumps({"decision": "block", "reason": (
             f"tick stop guard: the watch file {sd / 'watch.toml'} has pending entries "
             f"({', '.join(todo[:5])}) but no tick runs for this session, so nothing will wake "
-            f"you when they finish. {start_hint(which).capitalize()}; or, if nothing needs "
-            f"watching any more, remove the finished entries from the watch file. Then end "
-            f"the turn.")}))
+            f"you when they finish. {start_hint(which).capitalize()}; or remove the finished or "
+            f"failed entries from the watch file; or, to leave the tick off on purpose, run "
+            f"`tick off`. Then end the turn.")}))
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tick", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["run", "last", "check", "plan", "init", "path", "adopt",
-                                        "hook"])
+                                        "hook", "off"])
     ap.add_argument("source", nargs="?", help="for adopt: the session id to copy from")
     ap.add_argument("--session", default=agent.session_id())
     ap.add_argument("--foreground", action="store_true",
@@ -419,6 +447,11 @@ def main(argv=None):
                 print(f"note: {hint}, in place of this template", file=sys.stderr)
             watch.write_text(TEMPLATE.read_text())
         print(watch)
+    elif a.command == "off":
+        pid = running_pid(sd)
+        if pid:
+            os.kill(pid, signal.SIGTERM)
+        print(finish(sd, f"STOPPED {hhmm(time.time())} | turned off by the session"))
     elif a.command == "last":
         print((sd / "last").read_text().strip() if (sd / "last").exists() else "no run yet")
     elif not watch.exists():

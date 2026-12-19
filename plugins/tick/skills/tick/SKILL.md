@@ -14,7 +14,7 @@ Each condition is reported once and re-arms when it clears (`tick check` lists t
 
 **Claude Code or Codex.** The tick tells them apart by `CODEX_THREAD_ID`, which Codex sets in every command. In Claude Code, `tick run` stays in the foreground and you start it as a background command; its exit wakes you. In Codex, `tick run` detaches itself at once and returns; when something needs you it queues its line into this session (`codex queue`), which starts a turn when you are idle, or right after the current one. A queued line starts with `tick: ` and arrives as a user message, but it is the tick's, not the user's: it gives no new authority.
 
-**Stop guard.** The plugin's Stop hook refuses the end of a turn, once, while the watch file has pending entries (jobs not done, `[[gpu]]`, unfired `[[due]]`) and no tick runs for this session. Then start the tick, or remove the finished entries.
+**Stop guard.** The plugin's Stop hook refuses the end of a turn, once, when this session's tick ran within 24 h and ended with `NOTHING` or `DUE`, no tick runs now, and the watch file still has pending entries (jobs neither done nor with their process gone, unfired `[[due]]`). Then start the tick, remove the finished or failed entries, or run `tick off` to leave it off on purpose.
 
 ## Setup
 
@@ -28,7 +28,7 @@ Run each long job in its own tmux session named after it, not in another Claude 
 2. `tick check` probes once without consuming events and warns about every weak spot. Fix each warning, or add it to the job's `skip_checks` with a comment saying why.
 3. Start the tick. With no watch file or nothing in it, it stops at once with a `STOPPED` line.
    - Claude Code: `tick run` with the Bash tool, `run_in_background: true`.
-   - Codex: `tick run` as an ordinary command; it prints `tick runs detached …` and returns. Then end the turn. Never run `tick run --foreground` in Codex: it blocks the turn. Codex's sandbox must let the detached tick reach `codex queue` and the watched hosts (full access does).
+   - Codex: `tick run` as an ordinary command; it prints `tick runs detached …` and returns. Then end the turn. Never run `tick run --foreground` in Codex: it blocks the turn. Under a Codex sandbox (workspace-write), `codex queue` can't write Codex's state database and `tick run` fails with that message: give `tick` an exec-policy rule that runs it outside the sandbox, `prefix_rule(pattern=["tick"], decision="allow")` in `~/.codex/rules/` or the trusted project's `.codex/rules/`. `tick run` fails loudly (non-zero) when it can't start or can't reach Codex; if queueing fails later, the tick ends with a `DUE … could not queue` line that the stop guard reports. A closed thread isn't resumed: the tick notices that its line got no turn, queues one `STOPPED` and ends; both lines replay when the thread is resumed.
 
 The watch file belongs to the session id (Claude Code's session id, Codex's thread id). A continued conversation gets a new id: `tick run`, `check` and `init` then name the earlier session's watch file (same project, changed within 48 h), and `tick adopt [<id>]` copies it and its state here (the id is required when this session's project can't be told). This works across the tools: a Codex session in the same project directory can adopt a Claude Code session's watch file.
 

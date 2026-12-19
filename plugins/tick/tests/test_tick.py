@@ -14,9 +14,13 @@ sys.path.insert(0, str(ROOT))
 from claude_tick import cli, cost  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp())
-# A run inside a Codex session must not leak its thread into the Claude Code tests.
-ENV = {**{k: v for k, v in os.environ.items() if k not in ("CODEX_THREAD_ID", "CODEX_HOME", "TICK_TOOL")},
-       "CLAUDE_TICK_HOME": str(TMP / "state"), "CLAUDE_CODE_SESSION_ID": "test"}
+# Never the real ~/.claude or ~/.codex: a temporary HOME, here and in every tick started.
+# TICK_TOOL pins the tool, since these tests may run under either agent.
+os.environ["HOME"] = str(TMP / "home0")
+for k in ("CODEX_THREAD_ID", "CODEX_HOME", "TICK_TOOL"):
+    os.environ.pop(k, None)
+ENV = {**os.environ, "CLAUDE_TICK_HOME": str(TMP / "state"), "CLAUDE_CODE_SESSION_ID": "test",
+       "TICK_TOOL": "claude"}
 LOG = TMP / "run.log"
 WATCH = TMP / "state" / "test" / "watch.toml"
 
@@ -517,6 +521,8 @@ QUEUED = TMP / "queued.jsonl"
 FAKE_CODEX = TMP / "fake-codex"
 FAKE_CODEX.write_text(f"""#!{sys.executable}
 import json, os, sys
+if os.environ.get("FAKE_FAIL"):
+    sys.exit("failed to initialize sqlite local db")
 a = sys.argv[1:]
 with open({str(QUEUED)!r}, "a") as f:
     f.write(json.dumps({{"thread": a[a.index("--thread") + 1], "message": a[a.index("--message") + 1]}}) + "\\n")
@@ -525,7 +531,8 @@ if os.environ.get("FAKE_TURN"):  # the session takes a turn: its rollout grows
         f.write("{{}}\\n")
 """)
 FAKE_CODEX.chmod(0o755)
-CENV = {**ENV, "CODEX_THREAD_ID": "cx", "CODEX_HOME": str(CODEX_HOME), "TICK_CODEX_BIN": str(FAKE_CODEX)}
+CENV = {**ENV, "TICK_TOOL": "codex", "CODEX_THREAD_ID": "cx", "CODEX_HOME": str(CODEX_HOME),
+        "TICK_CODEX_BIN": str(FAKE_CODEX)}
 
 
 def codex_tick(thread, *args, env=None):
@@ -568,22 +575,30 @@ def gone(thread, timeout=20):
     return cli.running_pid(TMP / "state" / thread) is None
 
 
-def test_codex_thread_id_wins_over_an_inherited_claude_session_id():
-    p = codex_tick("cx-id", "path")
+def test_the_nearest_agent_process_decides_the_tool():
+    both = {k: v for k, v in ENV.items() if k != "TICK_TOOL"}
+    both.update(CODEX_THREAD_ID="cx-id", CLAUDE_CODE_SESSION_ID="cl-id")
+    probe = [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(ROOT)!r}); "
+             "from claude_tick import agent; print(agent.tool(), agent.session_id())"]
+    for name in ("codex", "claude"):  # a parent process with that name, holding both ids
+        shim = TMP / "agents" / name
+        shim.parent.mkdir(exist_ok=True)
+        shim.write_text('#!/bin/sh\n"$@"\nexit $?\n')
+        shim.chmod(0o755)
+        out = subprocess.run([str(shim), *probe], env=both, capture_output=True, text=True).stdout
+        assert out.split() == [name, "cx-id" if name == "codex" else "cl-id"], (name, out)
+    p = codex_tick("cx-id", "path")  # TICK_TOOL pins it
     assert p.stdout.strip() == str(TMP / "state" / "cx-id" / "watch.toml"), p.stdout
-    p = subprocess.run([sys.executable, str(ROOT / "bin" / "tick"), "path"],
-                       env={**ENV, "TICK_TOOL": "claude", "CODEX_THREAD_ID": "cx-id"},
-                       capture_output=True, text=True, timeout=30)
-    assert p.stdout.strip().endswith("/test/watch.toml"), p.stdout
 
 
 def test_codex_run_detaches_queues_nothing_and_goes_on_then_ends_on_due():
     LOG.write_text("")
     codex_watch("cx-run")
+    path = rollout("cx-run")
     t = time.time()
-    p = codex_tick("cx-run", "run")
+    p = codex_tick("cx-run", "run", env={"FAKE_TURN": str(path)})
     assert p.returncode == 0 and "detached" in p.stdout and time.time() - t < 5, (p.stdout, p.stderr)
-    first, second = queued("cx-run", 2)  # no rollout: the turn check is skipped
+    first, second = queued("cx-run", 2)
     assert first.startswith("tick: NOTHING") and second.startswith("tick: NOTHING"), (first, second)
     assert "not by the user" in first and cli.running_pid(TMP / "state" / "cx-run")
     append_later("STAGEDONE 9", delay=0.1)
@@ -603,21 +618,44 @@ def test_codex_tick_ends_when_the_session_takes_no_turn():
     assert msgs[0].startswith("tick: NOTHING") and msgs[1].startswith("tick: STOPPED") \
         and "took no turn" in msgs[1], msgs
     assert gone("cx-closed")
-    path = rollout("cx-live")  # a live session answers each line: the tick goes on
-    codex_watch("cx-live")
-    assert codex_tick("cx-live", "run", env={"FAKE_TURN": str(path)}).returncode == 0
-    assert all(m.startswith("tick: NOTHING") for m in queued("cx-live", 3)), queued("cx-live", 3)
-    assert codex_tick("cx-live", "run", "--foreground").stdout.startswith("NOTHING")  # stops it
-    assert gone("cx-live")
+    assert codex_tick("cx-closed", "run", "--foreground").stdout.startswith("NOTHING")
 
 
-def test_codex_run_with_nothing_to_watch_stops_in_the_foreground():
+def test_codex_run_fails_loudly_when_it_could_not_work():
     p = codex_tick("cx-none", "run")
     assert p.returncode == 2 and p.stdout.startswith("STOPPED"), (p.returncode, p.stdout)
+    codex_watch("cx-norollout")
+    p = codex_tick("cx-norollout", "run")
+    assert p.returncode == 1 and "no rollout" in p.stderr, (p.returncode, p.stderr)
+    codex_watch("cx-badlog")
+    rollout("cx-badlog")
+    (TMP / "state" / "cx-badlog" / "tick.log").mkdir()
+    p = codex_tick("cx-badlog", "run")
+    assert p.returncode == 1 and "IsADirectoryError" in p.stderr, (p.returncode, p.stderr)
+    assert not cli.running_pid(TMP / "state" / "cx-badlog")
+    ro = TMP / "codex-ro"
+    (ro / "sessions").mkdir(parents=True)
+    (ro / "state_5.sqlite").write_text("")
+    (ro / "state_5.sqlite").chmod(0o444)
+    codex_watch("cx-ro")
+    p = codex_tick("cx-ro", "run", env={"CODEX_HOME": str(ro)})
+    assert p.returncode == 1 and "not writable" in p.stderr and "prefix_rule" in p.stderr, p.stderr
+
+
+def test_a_failed_queue_ends_with_a_due_line_and_the_guard_then_speaks():
+    LOG.write_text("")
+    codex_watch("cx-qfail")
+    rollout("cx-qfail")
+    p = codex_tick("cx-qfail", "run", env={"FAKE_FAIL": "1", "TICK_QUEUE_RETRY_S": "0.5"})
+    assert p.returncode == 0, p.stderr
+    assert gone("cx-qfail")  # after 3 tries
+    last = codex_tick("cx-qfail", "last").stdout
+    assert last.startswith("DUE") and "could not queue" in last and "sqlite" in last, last
+    assert stop_hook("cx-qfail", codex=True)["decision"] == "block"
 
 
 def test_codex_sleep_policy_reads_the_rollout_and_never_compacts():
-    path = rollout("cx-cost", "\n".join(json.dumps(x) for x in (
+    rollout("cx-cost", "\n".join(json.dumps(x) for x in (
         {"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
         {"type": "event_msg", "payload": {"type": "token_count", "info": {
             "last_token_usage": {"input_tokens": 210_000, "cached_input_tokens": 200_000}}}})) + "\n")
@@ -664,33 +702,51 @@ def stop_hook(session, codex=False, **extra):
 
 
 def test_stop_guard_refuses_once_while_watches_are_pending_and_no_tick_runs():
+    sd = TMP / "state" / "guard"
     assert stop_hook("guard-none") is None  # no watch file: nothing to guard
     LOG.write_text("")
     w = codex_watch("guard")
     w.write_text(w.read_text().replace("keep_warm_s = 2", "keep_warm_s = 60"))
+    assert stop_hook("guard") is None  # no tick ever ran here
+    (sd / "last").write_text("DUE 10:00 | something\n")
     out = stop_hook("guard")
     assert out["decision"] == "block" and "job" in out["reason"] \
-        and "run_in_background" in out["reason"], out
+        and "run_in_background" in out["reason"] and "tick off" in out["reason"], out
     assert "detaches" in stop_hook("guard", codex=True)["reason"]
     assert stop_hook("guard", stop_hook_active=True) is None  # never twice in a turn
     assert stop_hook("guard", hook_event_name="SubagentStop") is None
     runner = subprocess.Popen([sys.executable, str(ROOT / "bin" / "tick"), "run"],
                               env={**ENV, "CLAUDE_CODE_SESSION_ID": "guard"}, stdout=subprocess.PIPE)
     try:
-        end = time.time() + 10
-        while not cli.running_pid(TMP / "state" / "guard") and time.time() < end:
+        end = time.time() + 10  # running, and its first poll saved the job's state
+        while time.time() < end and not (cli.running_pid(sd) and cli.load_state(sd).get("jobs")):
             time.sleep(0.1)
         assert stop_hook("guard") is None  # a tick runs
     finally:
         runner.kill()
         runner.wait()
     assert stop_hook("guard")["decision"] == "block"  # it ended: refused again
-    st = TMP / "state" / "guard" / "state.json"
-    s = json.loads(st.read_text())
-    s["jobs"][next(iter(s["jobs"]))]["done"] = ["STAGEDONE"]
-    st.write_text(json.dumps(s))
+    old = time.time() - (cli.GUARD_H + 1) * 3600
+    os.utime(sd / "last", (old, old))
+    assert stop_hook("guard") is None  # the tick ended long ago
+    (sd / "last").write_text("DUE 10:00 | something\n")
+    p = subprocess.run([sys.executable, str(ROOT / "bin" / "tick"), "off"],
+                       env={**ENV, "CLAUDE_CODE_SESSION_ID": "guard"}, capture_output=True, text=True)
+    assert p.stdout.startswith("STOPPED") and stop_hook("guard") is None  # turned off on purpose
+    (sd / "last").write_text("NOTHING 10:00\n")
+    st = json.loads((sd / "state.json").read_text())
+    job = next(iter(st["jobs"]))
+    st["latched"] = ["tmux:job"]  # its process is gone: it can't finish any more
+    (sd / "state.json").write_text(json.dumps(st))
+    assert stop_hook("guard") is None
+    st["latched"], st["jobs"][job]["done"] = [], ["STAGEDONE"]
+    (sd / "state.json").write_text(json.dumps(st))
     assert stop_hook("guard") is None  # everything finished: the turn may end
-    (TMP / "state" / "guard" / "watch.toml").write_text("not toml [")
+    w.write_text('[[gpu]]\nidle_below = 10\n')
+    assert stop_hook("guard") is None  # a GPU rule alone never ends
+    w.write_text(cli.TEMPLATE.read_text())
+    assert stop_hook("guard") is None  # a bare `tick init`
+    w.write_text("not toml [")
     assert stop_hook("guard") is None  # a broken watch file never traps the session
 
 
