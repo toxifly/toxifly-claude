@@ -14,7 +14,7 @@ A hook blocks Claude's `git push` while the push would carry code that was never
 2. Run the `simplify` skill on that range (args: the range). Commit its edits ("Review: simplify").
 3. Run the `code-review` skill with `--fix` on the range again, now including the simplify commit: `medium --fix <base>..HEAD` under ~1,500 changed lines, `high --fix <base>..HEAD` above. Never `max` or `ultra` unless the user asked. Check each applied fix makes sense; revert any that doesn't, and say so. Commit the rest ("Review: fixes").
 4. Run the project's tests as its own instructions say (the cheapest gate that covers the changed code), fix what breaks, commit.
-5. `review-gate mark --by claude` adds `Review-gate: reviewed` and `Review-gate-by: claude` to HEAD's message (amending it, as it is unpushed, or adding an empty "Review: no changes" commit if HEAD is already pushed). It refuses while tracked files have uncommitted changes. Then push.
+5. `review-gate mark --by claude` adds `Review-gate: reviewed` and `Review-gate-by: claude` to HEAD's message (amending it, as it is unpushed, or adding an empty "Review: no changes" commit if HEAD is already pushed). It refuses while tracked files have uncommitted changes, on a detached HEAD, and on the repository's default branch; the message names the branch and the folder it ran in. If that is the wrong checkout, change into the right one. Add `--on-default-branch` only when the reviewed commits really are on the default branch and are pushed from there. Then push.
 
 ## Report to the user
 
