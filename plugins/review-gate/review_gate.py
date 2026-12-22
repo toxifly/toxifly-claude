@@ -103,11 +103,16 @@ HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][\w.-]*)\2")
 
 
 def git(repo, *args, check=True, stdin=None):
-    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, input=stdin,
-                       encoding="utf-8", errors="surrogateescape")
-    if check and p.returncode:
-        raise RuntimeError(p.stderr.strip() or f"git {' '.join(args)} failed")
-    return p.stdout.strip() if p.returncode == 0 else None
+    """git's output, stripped, or with -z exactly as it is: a path can start with a space.
+    Decoded by hand, as text mode would turn a carriage return inside a line into a new line."""
+    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                       input=stdin and stdin.encode("utf-8", "surrogateescape"))
+    out, err = (b.decode("utf-8", "surrogateescape") for b in (p.stdout, p.stderr))
+    if p.returncode:
+        if check:
+            raise RuntimeError(err.strip() or f"git {' '.join(args)} failed")
+        return None
+    return out if "-z" in args else out.strip()
 
 
 def config(repo):
@@ -181,13 +186,13 @@ def plan(repo, committed=()):
         [*tips, "--not", "--exclude=*/HEAD", "--remotes"]
     commits, lines, _ = changes(repo, revs) if born else ([], {}, {})
     rng = review_range(repo, commits) if born else f"{empty_tree(repo)}..HEAD"
+    cfg, warning = config(repo)
     if pending:
-        for path, n in uncommitted(repo, merging).items():
+        for path, n in uncommitted(repo, cfg, merging).items():
             lines[path] = lines.get(path, 0) + n
         commits = [["(uncommitted)"]] + commits
         if born and len(commits) == 1:
             rng = f"{git(repo, 'rev-parse', '--short=12', 'HEAD')}..HEAD"
-    cfg, warning = config(repo)
     code = code_lines(repo, lines, cfg)
     return {"commits": commits, "code": code, "lines": sum(code.values()),
             "sensitive": sorted(p for p in code if matches(p, cfg["sensitive"])),
@@ -203,53 +208,87 @@ def merge_heads(repo):
 
 
 def hunks(repo, base):
-    """{path: [(first new line, the line after the last, Counter of deleted lines)]} of the
-    tracked changes against base."""
-    diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short", "-M",
-            "--diff-filter=u"]  # u: an unmerged path is listed a second time, as itself
-    paths = git(repo, *diff, "--name-only", "-z", base).split("\0")
-    patch = git(repo, *diff, "-U0", "--inter-hunk-context=0", base)
-    found = {}
+    """{path: [[first new line, the line after the last, Counter of deleted lines]]}, in file
+    order, of the tracked changes against base; None if git's list of paths and its patch
+    can't be matched up."""
+    diff = ["diff", "-z", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
+            "-M", "--diff-filter=u"]  # u: an unmerged path is listed a second time, as itself
+    fields = iter(git(repo, *diff, "--name-status", base).split("\0"))
+    paths = []  # one for each section of the patch
+    for status in filter(None, fields):
+        path = next(fields)
+        if status[0] in "RC":
+            path = next(fields)  # the new name
+        # a changed type (a file that became a symlink) is a deletion and then a new file
+        paths += [path] * (2 if status == "T" else 1)
+    patch = git(repo, *diff, "-p", "-U0", "--inter-hunk-context=0", base)
     # every content line has a prefix, so only a file's header starts with "diff --git"
-    for path, text in zip(paths, re.split(r"^diff --git ", patch, flags=re.M)[1:]):
-        mine = found[path] = []
+    sections = re.split(r"^diff --git ", patch, flags=re.M)[1:]
+    if len(paths) != len(sections):
+        return None
+    found = {}
+    for path, text in zip(paths, sections):
+        mine, in_hunk = found.setdefault(path, []), False
         for line in text.split("\n"):
             m = HUNK.match(line)
             if m:
                 n = int(m[2] or 1)
                 start = int(m[1]) + (n == 0)  # a pure deletion names the line before it
-                mine.append((start, start + n, Counter()))
-            elif mine and line.startswith("-"):
+                mine.append([start, start + n, Counter()])
+                in_hunk = True
+            elif in_hunk and line.startswith("-"):
                 mine[-1][2][line] += 1
     return found
 
 
-def resolved(repo, parents):
+def common_lines(ours, theirs):
+    """What each hunk in ours shares with the hunks in theirs that touch it: [(set of new
+    lines, Counter of deleted lines)]. One walk over both sorted lists, as a large merge can
+    have tens of thousands of hunks."""
+    shared, i = [], 0
+    for start, end, deleted in ours:
+        while i < len(theirs) and theirs[i][1] < start:
+            i += 1
+        added, gone, k = set(), Counter(), i
+        while k < len(theirs) and theirs[k][0] <= end:
+            a, b, lines = theirs[k]
+            added.update(range(max(a, start), min(b, end)))
+            small, large = sorted((lines, deleted), key=len)
+            for line in small:
+                if line in large:
+                    gone[line] += lines[line]
+            k += 1
+        shared.append((added, deleted & gone))
+    return shared
+
+
+def resolved(repo, parents, cfg):
     """{path: lines} of the tracked changes that differ from every parent of an unfinished
-    merge: what the merge itself changes, not what it takes over from one side."""
-    first, *rest = (hunks(repo, p) for p in parents)
+    merge: what the merge itself changes, not what it takes over from one side. Only code
+    paths are looked at. None if a diff can't be read."""
+    diffs = [hunks(repo, p) for p in parents]
+    if None in diffs:
+        return None
+    first, *rest = diffs
     lines = {}
-    for path in set(first).intersection(*rest):
+    for path in code_lines(repo, dict.fromkeys(set(first).intersection(*rest), 1), cfg):
         n = 0
-        for start, end, deleted in first[path]:
-            added = set(range(start, end))
-            for other in rest:
-                near = [h for h in other[path] if h[0] <= end and start <= h[1]]
-                added &= {i for a, b, _ in near for i in range(a, b)}
-                deleted = deleted & sum((d for _, _, d in near), Counter())
+        for each in zip(*(common_lines(first[path], other[path]) for other in rest)):
+            added = set.intersection(*(a for a, _ in each))
+            deleted = functools.reduce(lambda x, y: x & y, (d for _, d in each))
             n += len(added) + sum(deleted.values())
         lines[path] = n
     return lines
 
 
-def uncommitted(repo, merging=()):
+def uncommitted(repo, cfg, merging=()):
     """{path: changed lines} of tracked changes against HEAD (in an unfinished merge: against
     HEAD and each commit in `merging`) and of untracked files."""
-    if merging:
-        lines = resolved(repo, ["HEAD", *merging])
-    else:
+    lines = resolved(repo, ["HEAD", *merging], cfg) if merging else None
+    if lines is None:
         base, lines = "HEAD" if is_commit(repo, "HEAD") else empty_tree(repo), {}
-        for entry in git(repo, "diff", "--numstat", "--no-renames", base).splitlines():
+        for entry in filter(None, git(repo, "diff", "--numstat", "--no-renames", "-z", base)
+                            .split("\0")):
             added, deleted, path = entry.split("\t", 2)
             lines[path] = sum(int(n) for n in (added, deleted) if n.isdigit())
     for path in filter(None, git(repo, "ls-files", "-z", "--others", "--exclude-standard")
@@ -354,8 +393,9 @@ def codex_steps(rng):
             f"{shlex.quote(simplify)} </dev/null`, check its edits and commit them "
             f"(\"Review: simplify\"); (2) `codex review {opts} --base {base} </dev/null` (report "
             f"only), fix each real finding and commit (\"Review: fixes\"); (3) run the project's "
-            f"tests and fix what breaks; (4) `review-gate mark --by codex`, then push again. Tell "
-            f"the user what the review changed.")
+            f"tests and fix what breaks; (4) `review-gate mark --by codex` (with "
+            f"`--on-default-branch` only if the reviewed commits really are on the default "
+            f"branch), then push again. Tell the user what the review changed.")
 
 
 def pushes(command, cwd, shell_vars=None, committed=None, events=None):
@@ -563,9 +603,9 @@ def check(data, tool="claude"):
     notes, committed = [], {toplevel(r) for r in committed}
     for repo, bypass in dict.fromkeys(found):
         try:
+            if not toplevel(repo):
+                continue  # not a repo
             p = plan(repo, committed)
-        except RuntimeError:
-            continue  # not a repo
         except Exception as e:
             notes.append(f"review-gate failed in {repo}, push not checked: {e!r}.")
             continue

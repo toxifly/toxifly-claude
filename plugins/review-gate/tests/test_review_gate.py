@@ -307,6 +307,73 @@ def test_an_unfinished_merge_follows_a_file_the_other_side_moved():
     assert rg.plan(w, {str(w)})["lines"] == 0
 
 
+def test_an_unfinished_merge_with_a_changed_file_type_still_counts_the_other_files():
+    """A file that became a symlink has two sections in git's patch and one path in its list."""
+    for side in ("theirs", "ours"):
+        w = repo(f"mergetype-{side}")
+        for name in ("AGENTS.md", "CLAUDE.md", "z.py"):
+            commit(w, name, code(20, name[0]))
+        sh(w, "git", "push", "-q")
+        sh(w, "git", "checkout", "-q", "-b", "work")
+        links, other = ("main", "work") if side == "theirs" else ("work", "main")
+        sh(w, "git", "checkout", "-q", links)
+        (w / "CLAUDE.md").unlink()
+        (w / "CLAUDE.md").symlink_to("AGENTS.md")
+        sh(w, "git", "commit", "-qam", "link")
+        sh(w, "git", "checkout", "-q", other)
+        commit(w, "b.py", code(3))
+        sh(w, "git", "push", "-q", "origin", "main")
+        sh(w, "git", "checkout", "-q", "work")
+        sh(w, "git", "merge", "-q", "--no-commit", "origin/main")
+        with open(w / "z.py", "a") as f:
+            f.write(code(50, "new"))
+        assert rg.plan(w, {str(w)})["code"].get("z.py") == 50, side
+        out = hook(w, FINISH)
+        assert out and "unreviewed" in out["hookSpecificOutput"]["permissionDecisionReason"], side
+
+
+def test_an_unfinished_merge_whose_diff_cannot_be_read_counts_everything():
+    w = merging("mergeodd", code(60), code(61), "t = 1\n" + code(60))
+    real, rg.hunks = rg.hunks, lambda repo, base: None
+    try:
+        assert rg.plan(w, {str(w)})["code"]["main.py"] == 100
+    finally:
+        rg.hunks = real
+
+
+def test_an_unfinished_merge_with_very_many_hunks_is_counted_in_time():
+    n = 20000
+    ours = [[4 * i + 1, 4 * i + 2, rg.Counter({"-a": 1})] for i in range(n)]
+    whole = [[1, 4 * n + 1, rg.Counter({"-a": n, **{f"-{i}": 1 for i in range(n)}})]]
+    t = time.time()
+    for a, b, lines, deleted in ((ours, ours, n, n), (ours, whole, n, n), (whole, ours, n, n)):
+        shared = rg.common_lines(a, b)
+        assert sum(len(x) for x, _ in shared) == lines
+        assert sum(sum(d.values()) for _, d in shared) == deleted
+    assert time.time() - t < 3
+
+
+def test_an_unfinished_merge_reads_odd_names_and_carriage_returns():
+    w = merging("mergenames", code(60), code(61), "t = 1\n" + code(60))
+    (w / " first.py").write_text(code(5))
+    (w / "\"q\" é.py").write_text("a\rdiff --git x\r@@ -1 +1,50 @@\n" * 4)
+    sh(w, "git", "add", "-A")
+    assert rg.plan(w, {str(w)})["code"] == {" first.py": 5, "\"q\" é.py": 4}
+    sh(w, "git", "commit", "-qm", "merge")
+    (w / " first.py").write_text(code(7))
+    assert rg.plan(w, {str(w)})["code"] == {" first.py": 2}  # outside a merge too
+
+
+def test_a_failure_inside_a_repo_is_reported_and_a_push_outside_one_is_not():
+    w = repo("broken")
+    commit(w, "a.py", code(40))
+    tree = sh(w, "git", "rev-parse", "HEAD^{tree}")
+    (w / ".git/objects" / tree[:2] / tree[2:]).unlink()
+    note = context(w, "git push")
+    assert note and "push not checked" in note, note
+    assert hook(TMP, "git push") is None and context(TMP, "git push") is None
+
+
 def test_an_unfinished_merge_of_an_unpushed_branch_counts_its_unreviewed_commits():
     w = repo("mergelocal")
     sh(w, "git", "checkout", "-q", "-b", "side")
