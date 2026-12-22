@@ -68,6 +68,12 @@ tuning goes in `.review-gate.toml` (see the docstring of `review_gate.py`). It r
 command Claude runs (through `cd`, wrappers, `bash -c` and heredocs) but not script files,
 so a push from inside `./ship.sh` passes unchecked. A command that commits and then pushes (`git commit … && git push`)
 is checked with its uncommitted changes counted, since the hook runs before the commit exists.
+If that commit ends a merge, only the lines that differ from every parent count, plus the
+merged commits that are neither pushed nor reviewed.
+
+`review-gate mark` refuses on a detached HEAD, and on the repository's default branch unless
+`--on-default-branch` is given. Every command refuses arguments it doesn't know, and `--help`
+runs nothing.
 
 ### Codex CLI
 

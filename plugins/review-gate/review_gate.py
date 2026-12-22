@@ -4,7 +4,9 @@
   review-gate hook [claude|codex]   PreToolUse/PostToolUse hook for Bash (hook JSON on stdin)
   review-gate plan [--by codex]     what a push from this repo needs now, and why
   review-gate mark --by claude|codex
-                                    record HEAD as reviewed by that tool (after the fixes)
+                                    record HEAD as reviewed by that tool (after the fixes);
+                                    refused on a detached HEAD, and on the default branch
+                                    unless --on-default-branch says it is meant
   review-gate reviews [base]        each review since base: who did it, the commits it covered
   review-gate cross-review [base]   an independent, report-only review of the commits since
                                     base that no Claude review or cross-review covered: by
@@ -12,6 +14,9 @@
                                     installed or signed in; nothing if there are none
   review-gate install-codex         add the gate's hooks to Codex's hooks.json (backed up)
   review-gate uninstall-codex       remove them again
+  review-gate [command] --help      this text; nothing is run
+
+An argument a command doesn't know is an error, and the command doesn't run.
 
 The same code serves Claude Code and Codex CLI: both send the hook JSON with `tool_name`
 "Bash" and the command in `tool_input.command`, and both take the same deny and
@@ -27,7 +32,9 @@ rebases. A review covers the commits since the previous review, or, with the tra
 `Review-gate-covers: <commit>` that cross-review writes, every commit since that one. New code = non-merge commits reachable
 from HEAD but not from the newest reviewed commit, nor from a remote branch other than this
 branch's own upstream (those went through their own flow). With no reviewed commit yet,
-everything already pushed is the baseline. Scripts run from a file (`./ship.sh`) are not
+everything already pushed is the baseline. When a command commits before it pushes, its
+uncommitted changes count too; if that commit ends a merge, only the lines that differ from
+every parent do, and the merged commits count like any others. Scripts run from a file (`./ship.sh`) are not
 read, so a push inside one passes unchecked. Files marked `linguist-generated` or
 `linguist-documentation` in .gitattributes are never reviewed.
 
@@ -35,6 +42,7 @@ Per-repo overrides: `.review-gate.toml` at the repo root (min_lines, skip, sensi
 lists add to the defaults). Globs match the path with a leading "/", and `*` crosses
 directories, e.g. "*/crates/ffi*".
 """
+import argparse
 import contextlib
 import functools
 import fnmatch
@@ -46,6 +54,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 try:
@@ -89,15 +98,21 @@ SHELL_SCRIPT_OPT = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 GIT_ARG_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+HUNK = re.compile(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@")
 HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][\w.-]*)\2")
 
 
 def git(repo, *args, check=True, stdin=None):
-    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, input=stdin,
-                       encoding="utf-8", errors="surrogateescape")
-    if check and p.returncode:
-        raise RuntimeError(p.stderr.strip() or f"git {' '.join(args)} failed")
-    return p.stdout.strip() if p.returncode == 0 else None
+    """git's output, stripped, or with -z exactly as it is: a path can start with a space.
+    Decoded by hand, as text mode would turn a carriage return inside a line into a new line."""
+    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                       input=stdin and stdin.encode("utf-8", "surrogateescape"))
+    out, err = (b.decode("utf-8", "surrogateescape") for b in (p.stdout, p.stderr))
+    if p.returncode:
+        if check:
+            raise RuntimeError(err.strip() or f"git {' '.join(args)} failed")
+        return None
+    return out if "-z" in args else out.strip()
 
 
 def config(repo):
@@ -156,25 +171,28 @@ def plan(repo, committed=()):
     """Commits and per-file changed lines (summed over commits) the next push would carry
     unreviewed. If the repo's top level is in `committed`, the push comes after a
     `git commit` in the same command, so the uncommitted changes (tracked and untracked)
-    count too: at hook time they aren't committed yet."""
+    count too: at hook time they aren't committed yet. If that commit ends a merge, the push
+    also carries the commits being merged."""
     repo = git(repo, "rev-parse", "--show-toplevel")
     pending = repo in committed
     upstream = git(repo, "rev-parse", "--abbrev-ref", "@{upstream}", check=False)
     others = ([f"--exclude={upstream}"] if upstream else []) + ["--exclude=*/HEAD", "--remotes"]
     born = is_commit(repo, "HEAD")  # a new repo's first commit may come in this command
-    reviewed = git(repo, "log", "--format=%H", f"--grep=^{TRAILER}$", "HEAD", "--not",
+    merging = merge_heads(repo) if pending else []
+    tips = ["HEAD", *merging]
+    reviewed = git(repo, "log", "--format=%H", f"--grep=^{TRAILER}$", *tips, "--not",
                    *others).split() if born else []
-    revs = ["HEAD", "--not", *reviewed, *others] if reviewed else \
-        ["HEAD", "--not", "--exclude=*/HEAD", "--remotes"]
+    revs = [*tips, "--not", *reviewed, *others] if reviewed else \
+        [*tips, "--not", "--exclude=*/HEAD", "--remotes"]
     commits, lines, _ = changes(repo, revs) if born else ([], {}, {})
     rng = review_range(repo, commits) if born else f"{empty_tree(repo)}..HEAD"
+    cfg, warning = config(repo)
     if pending:
-        for path, n in uncommitted(repo).items():
+        for path, n in uncommitted(repo, cfg, merging).items():
             lines[path] = lines.get(path, 0) + n
         commits = [["(uncommitted)"]] + commits
         if born and len(commits) == 1:
             rng = f"{git(repo, 'rev-parse', '--short=12', 'HEAD')}..HEAD"
-    cfg, warning = config(repo)
     code = code_lines(repo, lines, cfg)
     return {"commits": commits, "code": code, "lines": sum(code.values()),
             "sensitive": sorted(p for p in code if matches(p, cfg["sensitive"])),
@@ -183,13 +201,96 @@ def plan(repo, committed=()):
             "warning": warning}
 
 
-def uncommitted(repo):
-    """{path: changed lines} of tracked changes against HEAD and of untracked files."""
-    base = "HEAD" if is_commit(repo, "HEAD") else empty_tree(repo)
+def merge_heads(repo):
+    """The commits an unfinished merge is merging into HEAD; [] if there is none."""
+    path = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"))
+    return path.read_text().split() if path.exists() else []
+
+
+def hunks(repo, base):
+    """{path: [[first new line, the line after the last, Counter of deleted lines]]}, in file
+    order, of the tracked changes against base; None if git's list of paths and its patch
+    can't be matched up."""
+    diff = ["diff", "-z", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
+            "-M", "--diff-filter=u"]  # u: an unmerged path is listed a second time, as itself
+    fields = iter(git(repo, *diff, "--name-status", base).split("\0"))
+    paths = []  # one for each section of the patch
+    for status in filter(None, fields):
+        path = next(fields)
+        if status[0] in "RC":
+            path = next(fields)  # the new name
+        # a changed type (a file that became a symlink) is a deletion and then a new file
+        paths += [path] * (2 if status == "T" else 1)
+    patch = git(repo, *diff, "-p", "-U0", "--inter-hunk-context=0", base)
+    # every content line has a prefix, so only a file's header starts with "diff --git"
+    sections = re.split(r"^diff --git ", patch, flags=re.M)[1:]
+    if len(paths) != len(sections):
+        return None
+    found = {}
+    for path, text in zip(paths, sections):
+        mine, in_hunk = found.setdefault(path, []), False
+        for line in text.split("\n"):
+            m = HUNK.match(line)
+            if m:
+                n = int(m[2] or 1)
+                start = int(m[1]) + (n == 0)  # a pure deletion names the line before it
+                mine.append([start, start + n, Counter()])
+                in_hunk = True
+            elif in_hunk and line.startswith("-"):
+                mine[-1][2][line] += 1
+    return found
+
+
+def common_lines(ours, theirs):
+    """What each hunk in ours shares with the hunks in theirs that touch it: [(set of new
+    lines, Counter of deleted lines)]. One walk over both sorted lists, as a large merge can
+    have tens of thousands of hunks."""
+    shared, i = [], 0
+    for start, end, deleted in ours:
+        while i < len(theirs) and theirs[i][1] < start:
+            i += 1
+        added, gone, k = set(), Counter(), i
+        while k < len(theirs) and theirs[k][0] <= end:
+            a, b, lines = theirs[k]
+            added.update(range(max(a, start), min(b, end)))
+            small, large = sorted((lines, deleted), key=len)
+            for line in small:
+                if line in large:
+                    gone[line] += lines[line]
+            k += 1
+        shared.append((added, deleted & gone))
+    return shared
+
+
+def resolved(repo, parents, cfg):
+    """{path: lines} of the tracked changes that differ from every parent of an unfinished
+    merge: what the merge itself changes, not what it takes over from one side. Only code
+    paths are looked at. None if a diff can't be read."""
+    diffs = [hunks(repo, p) for p in parents]
+    if None in diffs:
+        return None
+    first, *rest = diffs
     lines = {}
-    for entry in git(repo, "diff", "--numstat", "--no-renames", base).splitlines():
-        added, deleted, path = entry.split("\t", 2)
-        lines[path] = sum(int(n) for n in (added, deleted) if n.isdigit())
+    for path in code_lines(repo, dict.fromkeys(set(first).intersection(*rest), 1), cfg):
+        n = 0
+        for each in zip(*(common_lines(first[path], other[path]) for other in rest)):
+            added = set.intersection(*(a for a, _ in each))
+            deleted = functools.reduce(lambda x, y: x & y, (d for _, d in each))
+            n += len(added) + sum(deleted.values())
+        lines[path] = n
+    return lines
+
+
+def uncommitted(repo, cfg, merging=()):
+    """{path: changed lines} of tracked changes against HEAD (in an unfinished merge: against
+    HEAD and each commit in `merging`) and of untracked files."""
+    lines = resolved(repo, ["HEAD", *merging], cfg) if merging else None
+    if lines is None:
+        base, lines = "HEAD" if is_commit(repo, "HEAD") else empty_tree(repo), {}
+        for entry in filter(None, git(repo, "diff", "--numstat", "--no-renames", "-z", base)
+                            .split("\0")):
+            added, deleted, path = entry.split("\t", 2)
+            lines[path] = sum(int(n) for n in (added, deleted) if n.isdigit())
     for path in filter(None, git(repo, "ls-files", "-z", "--others", "--exclude-standard")
                          .split("\0")):
         with contextlib.suppress(OSError):
@@ -292,8 +393,9 @@ def codex_steps(rng):
             f"{shlex.quote(simplify)} </dev/null`, check its edits and commit them "
             f"(\"Review: simplify\"); (2) `codex review {opts} --base {base} </dev/null` (report "
             f"only), fix each real finding and commit (\"Review: fixes\"); (3) run the project's "
-            f"tests and fix what breaks; (4) `review-gate mark --by codex`, then push again. Tell "
-            f"the user what the review changed.")
+            f"tests and fix what breaks; (4) `review-gate mark --by codex` (with "
+            f"`--on-default-branch` only if the reviewed commits really are on the default "
+            f"branch), then push again. Tell the user what the review changed.")
 
 
 def pushes(command, cwd, shell_vars=None, committed=None, events=None):
@@ -501,9 +603,9 @@ def check(data, tool="claude"):
     notes, committed = [], {toplevel(r) for r in committed}
     for repo, bypass in dict.fromkeys(found):
         try:
+            if not toplevel(repo):
+                continue  # not a repo
             p = plan(repo, committed)
-        except RuntimeError:
-            continue  # not a repo
         except Exception as e:
             notes.append(f"review-gate failed in {repo}, push not checked: {e!r}.")
             continue
@@ -532,8 +634,26 @@ def show(repo, tool="claude"):
         print(msg)
 
 
-def mark(repo, by):
-    """Add the trailers to HEAD if it is unpushed, else record them in an empty commit."""
+def is_default_branch(repo, branch):
+    """Whether branch is the remote's default one; where the clone doesn't know that, main
+    and master are taken for it."""
+    head = git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", check=False)
+    return branch == head.removeprefix("refs/remotes/origin/") if head else \
+        branch in ("main", "master")
+
+
+def mark(repo, by, on_default=False):
+    """Add the trailers to HEAD if it is unpushed, else record them in an empty commit. Only
+    on a branch, and on the default branch only with on_default: a shell left in another
+    checkout would otherwise put a review there that never happened."""
+    branch = git(repo, "symbolic-ref", "-q", "--short", "HEAD", check=False)
+    if not branch:
+        sys.exit(f"mark: HEAD is detached in {repo}, not on a branch; nothing marked. Run it in "
+                 f"the checkout of the branch that was reviewed.")
+    if not on_default and is_default_branch(repo, branch):
+        sys.exit(f"mark: {repo} is on {branch}, the default branch; nothing marked. Run it in the "
+                 f"checkout of the branch that was reviewed, or, if the reviewed commits are on "
+                 f"{branch} itself, add --on-default-branch.")
     if git(repo, "status", "--porcelain", "--untracked-files=no"):
         sys.exit("uncommitted changes: commit the review fixes first")
     if git(repo, "log", "-1", "--format=%(trailers:key=Review-gate,valueonly)") == "reviewed":
@@ -784,31 +904,51 @@ def uninstall_codex():
     print(f"removed review-gate's hooks from {path}")
 
 
-COMMANDS = {"plan": show, "mark": mark, "reviews": reviews, "cross-review": cross_review,
-            "install-codex": install_codex, "uninstall-codex": uninstall_codex}
+class Parser(argparse.ArgumentParser):
+    """--help prints the module's text; an error exits with 1, as 2 from a hook would block
+    the command it checks."""
+    def __init__(self, **kw):
+        super().__init__(allow_abbrev=False, **kw)
+
+    def format_help(self):
+        return __doc__
+
+    def error(self, message):
+        sys.exit(f"{self.prog}: {message}; nothing was run (review-gate --help prints the usage)")
+
+
+def parse(argv):
+    parser = Parser(prog="review-gate")
+    commands = parser.add_subparsers(dest="cmd", required=True)
+    commands.add_parser("hook").add_argument("tool", nargs="?", choices=TOOLS)
+    commands.add_parser("plan").add_argument("--by", choices=TOOLS, default="claude")
+    marking = commands.add_parser("mark")
+    marking.add_argument("--by", choices=TOOLS, required=True)
+    marking.add_argument("--on-default-branch", action="store_true")
+    for name in ("reviews", "cross-review"):
+        commands.add_parser(name).add_argument("base", nargs="?")
+    for name in ("install-codex", "uninstall-codex"):
+        commands.add_parser(name)
+    return parser.parse_args(argv or ["plan"])
 
 
 def main():
-    args = sys.argv[1:] or ["plan"]
-    cmd, rest, by = args[0], args[1:], None
-    if "--by" in rest:
-        i = rest.index("--by")
-        by, rest = (rest[i + 1] if i + 1 < len(rest) else ""), rest[:i] + rest[i + 2:]
-    if cmd == "hook":
-        hook(rest[0] if rest and rest[0] in TOOLS else None)
-        return
-    if cmd not in COMMANDS or (by is not None and by not in TOOLS) or len(rest) > 1 or \
-            (rest and cmd.endswith("codex")):
-        sys.exit(__doc__)
-    if cmd == "mark" and by is None:
-        sys.exit("say which tool reviewed: review-gate mark --by claude, or --by codex")
+    args = parse(sys.argv[1:])
     try:
-        if cmd == "plan":
-            show(Path.cwd(), by or "claude")
-        elif cmd == "mark":
-            mark(Path.cwd(), by)
+        if args.cmd == "hook":
+            hook(args.tool)
+        elif args.cmd == "plan":
+            show(Path.cwd(), args.by)
+        elif args.cmd == "mark":
+            mark(Path.cwd(), args.by, args.on_default_branch)
+        elif args.cmd == "reviews":
+            reviews(args.base)
+        elif args.cmd == "cross-review":
+            cross_review(args.base)
+        elif args.cmd == "install-codex":
+            install_codex()
         else:
-            COMMANDS[cmd](*rest)
+            uninstall_codex()
     except RuntimeError as e:
         sys.exit(str(e))
 
