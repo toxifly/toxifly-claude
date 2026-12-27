@@ -64,6 +64,11 @@ def wid(w):
     return f"{w['name']}|{w.get('log', '')}|{w.get('done', '')}"
 
 
+def inbox_key(w):
+    """An inbox is its place: watches of one name may look at several hosts or folders."""
+    return f"{w['name']}|{w.get('host') or 'local'}|{w['inbox']}"
+
+
 def patterns(w):
     """Python regexes in priority order: a line counts for the first kind it matches."""
     pats = {"fail": w.get("fail"), "done": w.get("done"),
@@ -143,14 +148,31 @@ class Evaluator:
             eta = parse_time(w.get("eta"))
             self.latch(f"overdue:{name}", f"{name}: overdue (eta {w.get('eta')})",
                        bool(eta) and self.now > eta + self.s["overdue_grace_min"] * 60)
-        if r.get("new"):
-            self.soft.append(f"{name} new: {' '.join(r['new'][:6])}")
+        self._inbox(w, r.get("inbox"))
         prog = js.get("prog")
         self.status[name] = " ".join(filter(None, [
             "done" if finished else "ok", load,
             f"(re-armed: {self.rearmed[name]})" if name in self.rearmed else "",
             pace_text(js), prog[0][-40:].strip() if prog else ""]))
         return cores
+
+    def _inbox(self, w, files):
+        """Reports the files that weren't in the folder's last listing, or had another mtime there.
+        Not by age: a file copied with its old time (`rsync -a`, `cp -p`) or moved in is new too.
+        Only the first listing has nothing to compare with and goes by the files' times."""
+        if files is None:  # not read: the next listing is compared with the last good one
+            return
+        box = self.st["inboxes"][inbox_key(w)]
+        old = box.get("files")
+        if old is None:
+            new = sorted(n for n, t in files.items() if t > box["since"])
+        else:
+            new = sorted(n for n, t in files.items() if old.get(n) != t)
+        if files or not old:  # an empty folder may be a mount that is away: keep what was there
+            self.st["inboxes"][inbox_key(w)] = {"files": files}
+        if new:
+            more = f" (+{len(new) - 6} more)" if len(new) > 6 else ""
+            self.soft.append(f"{w['name']} new: {' '.join(new[:6])}{more}")
 
     def _rearm(self, w, r, js):
         """A finished job that is evidently running again is watched again, so its next done

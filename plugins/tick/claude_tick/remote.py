@@ -1,14 +1,14 @@
 """Runs on the watched host (sent over ssh as source, stdlib only): one JSON line out.
 
 Input (appended by probe.py as `main(<spec>)`):
-  {"since": epoch, "sample_s": 2, "jobs": {id: {"log": glob, "offs": {file id: offset} or null,
+  {"sample_s": 2, "jobs": {id: {"log": glob, "offs": {file id: offset} or null,
    "heads": {file id: [n, hash of first n bytes]}, "paths": {path: file id},
    "pats": {kind: regex}, "activity", "tmux", "pgrep", "inbox"}}}
 `offs` null means the first poll: every file is a baseline (only the newest one's tail is read,
 for the current progress and count). Later, files not in `offs` are new and read in full.
 Out: per job `now` (this host's clock), the log hits, `files` (new offsets), `paths` and `heads`
 (for the next poll), `truncated` and `replaced` (below), `alive`, `tmux_created` (the tmux
-session's creation time), `cores`.
+session's creation time), `cores`, `inbox` ({name: mtime} of its files).
 """
 import glob
 import hashlib
@@ -211,6 +211,22 @@ def gpus():
     return utils, pids, known
 
 
+def listing(folder):
+    """{name: mtime} of the files in `folder`; None when it can't be read."""
+    out = {}
+    try:
+        with os.scandir(folder) as entries:
+            for e in entries:
+                try:
+                    if e.is_file():
+                        out[e.name] = e.stat().st_mtime
+                except OSError:  # gone since it was listed
+                    pass
+    except OSError:
+        return None
+    return out
+
+
 def main(spec):
     jobs, res = spec["jobs"], {}
     utils, gpu_pids, pids_known = gpus()
@@ -224,11 +240,7 @@ def main(spec):
         if job.get("activity"):
             r["act"] = max(map(mtime, glob.glob(job["activity"], recursive=True)), default=0)
         if job.get("inbox"):
-            try:
-                r["new"] = sorted(e.name for e in os.scandir(job["inbox"])
-                                  if e.is_file() and e.stat().st_mtime > spec["since"])[:20]
-            except OSError:
-                r["new"] = []
+            r["inbox"] = listing(job["inbox"])
         if job.get("tmux") or job.get("pgrep"):
             pids, r["alive"], created = roots(job)
             if created:

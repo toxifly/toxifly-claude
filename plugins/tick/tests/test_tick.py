@@ -137,6 +137,108 @@ def test_check_shows_new_events_without_consuming_them():
     assert "job FAIL" in tick("run")
 
 
+def inbox_poll(st, *folders, hosts=()):
+    """One poll of watches that share a name, one per folder; returns the lines it reports."""
+    watches = [{"name": "in", "inbox": str(f)} for f in folders]
+    for w, host in zip(watches, hosts):
+        w["host"] = host
+    ev, _ = cli.poll({"settings": dict(cli.DEFAULTS), "watch": watches}, st, time.time())
+    return ev.soft
+
+
+def inbox(name, *files):
+    box = TMP / name
+    box.mkdir()
+    for f in files:
+        aged(box / f)
+    return box
+
+
+def aged(path, seconds=3600):
+    """Writes a file with an old time, as `rsync -a` and `cp -p` leave it."""
+    path.write_text("x")
+    os.utime(path, (time.time() - seconds,) * 2)
+    return path
+
+
+def test_a_file_copied_with_its_old_time_is_reported_once():
+    box, st = inbox("inbox-old-time", "before.md"), {}
+    assert inbox_poll(st, box) == []
+    aged(box / "note.md")
+    aged(TMP / "moved.md").rename(box / "moved.md")
+    assert inbox_poll(st, box) == ["in new: moved.md note.md"]
+    assert inbox_poll(st, box) == []
+    for f in ("note.md", "before.md"):
+        (box / f).chmod(0o600)  # not news, whether reported or there before the watch
+    assert inbox_poll(st, box) == []
+    aged(box / "before.md", 60)  # rewritten
+    assert inbox_poll(st, box) == ["in new: before.md"]
+
+
+def test_inbox_files_survive_an_unreachable_host_or_folder():
+    box, st = inbox("inbox-away", "before.md"), {}
+    real = cli.probe.run
+    cli.probe.run = lambda host, spec: None
+    try:
+        assert inbox_poll(st, box) == []  # away from the start on
+        (box / "a.md").write_text("came while the host was away")
+        assert inbox_poll(st, box) == []
+    finally:
+        cli.probe.run = real
+    assert inbox_poll(st, box) == ["in new: a.md"]
+    away = TMP / "inbox-elsewhere"
+    box.rename(away)
+    assert inbox_poll(st, box) == []  # no folder
+    box.mkdir()
+    assert inbox_poll(st, box) == []  # an empty mount point
+    box.rmdir()
+    aged(away / "b.md")
+    away.rename(box)
+    assert inbox_poll(st, box) == ["in new: b.md"]
+
+
+def test_inboxes_of_one_name_keep_apart():
+    one, two, st = inbox("inbox-one"), inbox("inbox-two"), {}
+    real = cli.probe.run
+    cli.probe.run = lambda host, spec: None if host in down else real("local", spec)
+    down = {"h2"}
+    try:
+        assert inbox_poll(st, one, two, hosts=("h1", "h2")) == []
+        aged(one / "a.md")
+        (two / "a.md").write_text("x")
+        assert inbox_poll(st, one, two, hosts=("h1", "h2")) == ["in new: a.md"]
+        down.clear()
+        assert inbox_poll(st, one, two, hosts=("h1", "h2")) == ["in new: a.md"]
+        assert inbox_poll(st, one, two, hosts=("h1", "h2")) == []
+    finally:
+        cli.probe.run = real
+
+
+def test_many_inbox_files_are_counted_and_reported_once():
+    box, st = inbox("inbox-many"), {}
+    inbox_poll(st, box)
+    for i in range(1500):
+        (box / f"f{i:04}").write_text("x")
+    assert inbox_poll(st, box) == ["in new: f0000 f0001 f0002 f0003 f0004 f0005 (+1494 more)"]
+    assert inbox_poll(st, box) == []
+
+
+def test_an_older_state_file_keeps_its_last_look():
+    box = inbox("inbox-older", "before.md")
+    st = {"inbox_since": time.time() - 60, "jobs": {}, "hosts": {}}
+    (box / "a.md").write_text("came since the older version's last look")
+    assert inbox_poll(st, box) == ["in new: a.md"]
+
+
+def test_a_renamed_inbox_watch_starts_from_the_last_poll():
+    box, st = inbox("inbox-renamed", "before.md"), {}
+    assert inbox_poll(st, box) == []
+    (box / "a.md").write_text("came between two ticks")
+    cfg = {"settings": dict(cli.DEFAULTS), "watch": [{"name": "stage2", "inbox": str(box)}]}
+    cli.prune(cfg, st)
+    assert cli.poll(cfg, st, time.time())[0].soft == ["stage2 new: a.md"]
+
+
 def evaluator(st, minute):
     from claude_tick.watch import DEFAULTS, Evaluator
     return Evaluator({"settings": dict(DEFAULTS)}, st, now=1_000_000 + minute * 60)
