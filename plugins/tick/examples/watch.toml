@@ -42,7 +42,7 @@ tmux = "train"                      # must exist until `done`; its process tree 
 # pgrep = "python3"                 # same, by exact process name
 # gpu = "host"                      # count the host's GPU load as this job's even when its
 #                                   #   processes aren't listed on the GPU (containers)
-# inbox = "/path/to/reports"        # new files here wake the session (batched)
+# inbox = "/path/to/reports"        # new or changed files here wake the session (batched)
 eta = "2026-12-08 04:00"            # expected end, from measured pace (never a guess): drives the
 #                                   #   sleep decision and the overdue alarm. Omit until known.
 # skip_checks = ["count"]           # `tick check` warnings that don't apply; say why in a comment

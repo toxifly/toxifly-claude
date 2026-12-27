@@ -26,7 +26,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import agent, cost, probe
-from .watch import DEFAULTS, Evaluator, hhmm, pace_text, patterns, span, wid
+from .watch import DEFAULTS, Evaluator, hhmm, inbox_key, pace_text, patterns, span, wid
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "examples" / "watch.toml"
@@ -164,6 +164,8 @@ def prune(cfg, st):
     hosts = {host_of(x) for x in watches + cfg.get("gpu", [])}
     st["jobs"] = {k: v for k, v in st.get("jobs", {}).items() if k in {wid(w) for w in watches}}
     st["hosts"] = {k: v for k, v in st.get("hosts", {}).items() if k in hosts}
+    inboxes = {inbox_key(w) for w in watches if w.get("inbox")}
+    st["inboxes"] = {k: v for k, v in st.get("inboxes", {}).items() if k in inboxes}
     owner = lambda k: k.split(":", 1)[1].split("#")[0]
     st["latched"] = [k for k in st.get("latched", []) if owner(k) in names | hosts]
 
@@ -174,12 +176,14 @@ def poll(cfg, st, now):
     by_host = defaultdict(list)
     for w in cfg.get("watch", []):
         by_host[host_of(w)].append(w)
+        if w.get("inbox"):  # a new or renamed watch starts from the last poll
+            st.setdefault("inboxes", {}).setdefault(inbox_key(w), {"since": st.get("inbox_since", now)})
     gpu_rules = {host_of(g): g for g in cfg.get("gpu", [])}
     for h in gpu_rules:
         by_host.setdefault(h, [])
     status = {}
     for host, watches in by_host.items():
-        spec = {"since": st.get("inbox_since", now), "jobs": {
+        spec = {"jobs": {
             str(i): {"log": w.get("log"), **{k: st["jobs"].get(wid(w), {}).get(k)
                                               for k in ("offs", "heads", "paths")},
                      "pats": patterns(w), "activity": w.get("activity"), "tmux": w.get("tmux"),
