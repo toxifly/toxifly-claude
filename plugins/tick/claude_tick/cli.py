@@ -26,7 +26,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import agent, cost, probe
-from .watch import DEFAULTS, Evaluator, hhmm, inbox_key, pace_text, patterns, span, wid
+from .watch import (DEFAULTS, Evaluator, hhmm, inbox_key, pace_text, patterns, span,
+                    unknown_fields, wid)
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "examples" / "watch.toml"
@@ -137,6 +138,8 @@ def load_cfg(sd, which=None):
     cfg["settings"] = {**DEFAULTS, **tool_defaults, **cfg.get("settings", {})}
     if any("name" not in w for w in cfg.get("watch", [])):
         raise ValueError("every [[watch]] needs a name")
+    if any("at" not in d or "what" not in d for d in cfg.get("due", [])):
+        raise ValueError("every [[due]] needs `at` and `what`")
     return cfg
 
 
@@ -173,6 +176,9 @@ def prune(cfg, st):
 def poll(cfg, st, now):
     """One probe per host; returns the evaluator and a short status per item."""
     ev = Evaluator(cfg, st, now)
+    unknown = unknown_fields(cfg)  # each reported once, again only after it was mended
+    ev.events += [msg for msg in unknown if msg not in st.get("unknown", [])]
+    st["unknown"] = unknown
     by_host = defaultdict(list)
     for w in cfg.get("watch", []):
         by_host[host_of(w)].append(w)
@@ -405,6 +411,8 @@ def cmd_check(sd, session):
                   f"re-arms when its log is rewritten from the start or its tmux session recreated")
         for problem in review(w):
             print(f"    warning: {problem}")
+    for msg in unknown_fields(cfg):
+        print(f"  warning: {msg}")
     print("  new since the last poll: " + ("; ".join(ev.events + ev.soft) or "nothing"))
     print("  active conditions: " + (", ".join(st["latched"]) or "none"))
     print(f"  {nxt} | {p.summary()} | sleep cap {span(cap)}")

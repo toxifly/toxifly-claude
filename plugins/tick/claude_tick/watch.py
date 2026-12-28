@@ -1,4 +1,5 @@
 """Turn probe results into events. State persists across tick restarts."""
+import difflib
 import re
 import time
 from datetime import datetime
@@ -19,6 +20,15 @@ DEFAULTS = {
     "idle_cores": 0.1,
     "job_idle_min": 20,
     "eta_window_h": 3,
+}
+# Every field the tick reads, per table. A new one goes here and into examples/watch.toml.
+FIELDS = {
+    "settings": tuple(DEFAULTS),
+    "watch": ("name", "host", "log", "done", "fail", "errors", "progress", "progress_min",
+              "count", "count_total", "stall_min", "activity", "tmux", "pgrep", "gpu", "inbox",
+              "eta", "skip_checks"),
+    "gpu": ("host", "idle_below", "idle_min", "idle_max_min"),
+    "due": ("at", "what"),
 }
 DEFAULT_ERRORS = (r"Traceback \(most recent call last\)|out of memory|CUDA error|"
                   r"Segmentation fault|core dumped|panicked at|FATAL")
@@ -67,6 +77,33 @@ def wid(w):
 def inbox_key(w):
     """An inbox is its place: watches of one name may look at several hosts or folders."""
     return f"{w['name']}|{w.get('host') or 'local'}|{w['inbox']}"
+
+
+def header(table):
+    return "[settings]" if table == "settings" else f"[[{table}]]"
+
+
+def unknown_fields(cfg):
+    """One message per table or field the tick doesn't read. A misspelt field would otherwise
+    switch its check off without a word."""
+    def message(where, key, known, kind):
+        near = difflib.get_close_matches(key, known, 1)
+        home = [header(t) for t, fields in FIELDS.items() if key in fields]
+        hint = (f"; did you mean `{near[0]}`?" if near else
+                f"; it is a field of {' and '.join(home)}" if home else "")
+        return f"watch.toml: {where}unknown {kind} `{key}` is ignored{hint}"
+
+    found = []
+    for table, rows in cfg.items():
+        if table not in FIELDS:
+            found.append(message("", table, FIELDS, "entry"))
+            continue
+        for row in rows if isinstance(rows, list) else [rows]:
+            owner = row.get("name") or row.get("what") or row.get("host")
+            where = f"{header(table)}{f' {owner}' if owner else ''}: "
+            found += [message(where, key, FIELDS[table], "field")
+                      for key in row if key not in FIELDS[table]]
+    return found
 
 
 def patterns(w):
