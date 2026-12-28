@@ -3,6 +3,7 @@ tools: the Claude Code tests set CLAUDE_CODE_SESSION_ID, the Codex ones CODEX_TH
 fake `codex` (TICK_CODEX_BIN) that records each queued message."""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from claude_tick import cli, cost  # noqa: E402
+from claude_tick.watch import DEFAULTS, FIELDS, unknown_fields  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp())
 # Never the real ~/.claude or ~/.codex: a temporary HOME, here and in every tick started.
@@ -393,6 +395,70 @@ def test_check_reviews_the_watch_file():
     assert "no `progress`" in out and "no `count`" not in out and "pgrep" not in out, out
 
 
+def test_an_unknown_field_wakes_once_and_the_other_checks_go_on():
+    log = TMP / "unknown.log"
+    log.write_text("")
+    watch('error = "READ ERROR"', log=log)
+    msg = "[[watch]] job: unknown field `error` is ignored; did you mean `errors`?"
+    out = tick("check")
+    assert f"warning: watch.toml: {msg}" in out and out.count(msg) == 1, out
+    out = tick("run")
+    assert out.startswith("DUE") and out.count(msg) == 1, out
+    assert msg in tick("check")  # still there, so still a warning
+    append_later("STAGEDONE 1", log=log)
+    out = tick("run")
+    assert "job done: STAGEDONE 1" in out and "unknown" not in out, out
+    watch('errors = "READ ERROR"', log=log)
+    out = tick("run")
+    assert out.startswith("NOTHING"), out
+    watch('error = "READ ERROR"', log=log)  # misspelt again after it was mended
+    assert msg in tick("run")
+
+
+def test_unknown_fields_are_found_in_every_table():
+    cfg = {"settings": {**DEFAULTS, "polls": 1}, "poll_s": 5, "watches": [{"name": "a"}],
+           "watch": [{"name": "b", "stall_max_min": 5}],
+           "gpu": [{"host": "h", "idle_minutes": 3}, {"name": "card"}],
+           "due": [{"at": "2026-01-01 00:00", "what": "read", "colour": 1}]}
+    assert unknown_fields(cfg) == [
+        "watch.toml: [settings]: unknown field `polls` is ignored; did you mean `poll_s`?",
+        "watch.toml: unknown entry `poll_s` is ignored; it is a field of [settings]",
+        "watch.toml: unknown entry `watches` is ignored; did you mean `watch`?",
+        "watch.toml: [[watch]] b: unknown field `stall_max_min` is ignored; it is a field of [settings]",
+        "watch.toml: [[gpu]] h: unknown field `idle_minutes` is ignored; did you mean `idle_min`?",
+        "watch.toml: [[gpu]] card: unknown field `name` is ignored; it is a field of [[watch]]",
+        "watch.toml: [[due]] read: unknown field `colour` is ignored"], unknown_fields(cfg)
+
+
+def test_the_template_documents_exactly_the_known_fields():
+    documented, table = {}, None
+    for line in cli.TEMPLATE.read_text().splitlines():
+        if m := re.match(r"(?:# )?\[+(\w+)\]+", line):
+            table = m[1]
+        elif m := re.match(r"(?:# )?(\w+) = ", line):
+            documented.setdefault(table, set()).add(m[1])
+    assert documented == {t: set(f) for t, f in FIELDS.items()}, documented
+
+
+def test_a_due_without_its_time_is_named():
+    WATCH.write_text('[[due]]\nwhen = "2026-01-01 00:00"\nwhat = "read"\n')
+    try:
+        cli.load_cfg(WATCH.parent)
+    except ValueError as e:
+        assert "`at` and `what`" in str(e) and "unknown field `when`" in str(e), e
+    else:
+        raise AssertionError("a [[due]] without `at` was accepted")
+
+
+def test_a_file_with_only_a_misspelt_table_says_so_when_it_stops():
+    w = TMP / "state" / "only-typo" / "watch.toml"
+    w.parent.mkdir(parents=True)
+    w.write_text('[[watches]]\nname = "a"\n')
+    for env in ({**ENV, "CLAUDE_CODE_SESSION_ID": "only-typo"}, {**CENV, "CODEX_THREAD_ID": "only-typo"}):
+        p = subprocess.run([sys.executable, str(ROOT / "bin" / "tick"), "run"], env=env,
+                           capture_output=True, text=True, timeout=30)
+        assert p.returncode == 2 and "unknown entry `watches`" in p.stdout, (p.stdout, p.stderr)
+
 
 def test_done_rearms_after_the_log_is_truncated_or_replaced():
     log = TMP / "rearm.log"
@@ -709,6 +775,16 @@ def test_codex_run_detaches_queues_nothing_and_goes_on_then_ends_on_due():
     assert "job done: STAGEDONE 9" in due, msgs
     assert gone("cx-run"), "the tick goes on after a DUE"
     assert codex_tick("cx-run", "last").stdout.startswith("DUE")
+
+
+def test_codex_is_told_of_an_unknown_field():
+    LOG.write_text("")
+    codex_watch("cx-unknown", 'error = "READ ERROR"')
+    rollout("cx-unknown")
+    assert codex_tick("cx-unknown", "run").returncode == 0
+    msg = queued("cx-unknown", 1)[0]
+    assert msg.startswith("tick: DUE") and "unknown field `error`" in msg, msg
+    assert gone("cx-unknown")
 
 
 def test_codex_queues_no_second_nothing_while_the_first_is_unanswered():

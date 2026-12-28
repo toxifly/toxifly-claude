@@ -26,7 +26,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import agent, cost, probe
-from .watch import DEFAULTS, Evaluator, hhmm, inbox_key, pace_text, patterns, span, wid
+from .watch import (DEFAULTS, Evaluator, hhmm, inbox_key, pace_text, patterns, span,
+                    unknown_fields, wid)
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "examples" / "watch.toml"
@@ -135,8 +136,10 @@ def load_cfg(sd, which=None):
     tool_defaults = ({"keep_warm_s": CODEX_KEEP_WARM_S, "quiet_wake_tokens": CODEX_QUIET_WAKE}
                      if (which or agent.tool()) == agent.CODEX else {})
     cfg["settings"] = {**DEFAULTS, **tool_defaults, **cfg.get("settings", {})}
-    if any("name" not in w for w in cfg.get("watch", [])):
-        raise ValueError("every [[watch]] needs a name")
+    for table, needed in (("watch", ("name",)), ("due", ("at", "what"))):
+        if any(key not in row for row in cfg.get(table, []) for key in needed):
+            raise ValueError("; ".join([f"every [[{table}]] needs `{'` and `'.join(needed)}`",
+                                        *unknown_fields(cfg)]))
     return cfg
 
 
@@ -173,6 +176,9 @@ def prune(cfg, st):
 def poll(cfg, st, now):
     """One probe per host; returns the evaluator and a short status per item."""
     ev = Evaluator(cfg, st, now)
+    unknown = unknown_fields(cfg)  # each reported once, again only after it was mended
+    ev.events += [msg for msg in unknown if msg not in st.get("unknown", [])]
+    st["unknown"] = unknown
     by_host = defaultdict(list)
     for w in cfg.get("watch", []):
         by_host[host_of(w)].append(w)
@@ -251,7 +257,9 @@ def status_line(status):
     return ", ".join(f"{k} {v}" for k, v in status.items())
 
 
-NOTHING_TO_WATCH = "the watch file has no [[watch]], [[gpu]] or pending [[due]] entry: add one to {}"
+def nothing_to_watch(sd, cfg):
+    return "; ".join(["the watch file has no [[watch]], [[gpu]] or pending [[due]] entry: "
+                      f"add one to {sd / 'watch.toml'}", *unknown_fields(cfg)])
 
 
 def stopped(sd, msg):
@@ -260,8 +268,8 @@ def stopped(sd, msg):
     sys.exit(2)
 
 
-def nothing_line(sd, t):
-    return finish(sd, f"STOPPED {hhmm(t)} | {NOTHING_TO_WATCH.format(sd / 'watch.toml')}")
+def nothing_line(sd, cfg, t):
+    return finish(sd, f"STOPPED {hhmm(t)} | {nothing_to_watch(sd, cfg)}")
 
 
 def cmd_run(sd, session, foreground=False):
@@ -277,8 +285,9 @@ def cmd_run_codex(sd, session):
     """Codex can't wake on a background command's exit: detach, and queue each line into the
     session. After a NOTHING the tick goes on by itself, so a keep-warm wake costs one short
     reply; after a DUE or STOPPED it ends and the session restarts it."""
-    if not watched(load_cfg(sd), load_state(sd)):
-        stopped(sd, NOTHING_TO_WATCH.format(sd / "watch.toml"))
+    cfg = load_cfg(sd)
+    if not watched(cfg, load_state(sd)):
+        stopped(sd, nothing_to_watch(sd, cfg))
     transcript = agent.transcript_path(session, agent.CODEX)
     problem = agent.preflight() or (not transcript and (
         f"no rollout for thread {session} under {agent.codex_home()}, so the tick can't tell "
@@ -336,7 +345,7 @@ def run_once(sd, session):
     st, t0 = load_state(sd), time.time()
     cfg = load_cfg(sd)
     if not watched(cfg, st):
-        return nothing_line(sd, t0)
+        return nothing_line(sd, cfg, t0)
     prune(cfg, st)
     cap, p, nxt = decide(cfg, st, session, t0)
     soft, soft_since = [], None
@@ -347,7 +356,7 @@ def run_once(sd, session):
         except (OSError, ValueError) as e:
             return finish(sd, f"DUE {hhmm(now)} | watch.toml unreadable: {e}")
         if not watched(cfg, st):
-            return nothing_line(sd, now)
+            return nothing_line(sd, cfg, now)
         ev, status = poll(cfg, st, now)
         save_state(sd, st)
         if ev.soft:
@@ -405,7 +414,11 @@ def cmd_check(sd, session):
                   f"re-arms when its log is rewritten from the start or its tmux session recreated")
         for problem in review(w):
             print(f"    warning: {problem}")
-    print("  new since the last poll: " + ("; ".join(ev.events + ev.soft) or "nothing"))
+    unknown = unknown_fields(cfg)
+    for msg in unknown:
+        print(f"  warning: {msg}")
+    new = [e for e in ev.events + ev.soft if e not in unknown]
+    print("  new since the last poll: " + ("; ".join(new) or "nothing"))
     print("  active conditions: " + (", ".join(st["latched"]) or "none"))
     print(f"  {nxt} | {p.summary()} | sleep cap {span(cap)}")
 

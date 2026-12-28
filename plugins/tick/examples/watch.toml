@@ -1,5 +1,6 @@
 # claude-tick watch list for one session. Times are local, "YYYY-MM-DD HH:MM".
 # Edit freely while a tick runs: it is re-read on every poll. Patterns are Python regexes.
+# These are all the fields there are: the tick ignores any other and wakes the session to say so.
 
 # [settings]              # all optional; defaults shown
 # poll_s = 120            # seconds between probes (shell only, no tokens)
