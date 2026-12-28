@@ -400,7 +400,8 @@ def test_an_unknown_field_wakes_once_and_the_other_checks_go_on():
     log.write_text("")
     watch('error = "READ ERROR"', log=log)
     msg = "[[watch]] job: unknown field `error` is ignored; did you mean `errors`?"
-    assert f"warning: watch.toml: {msg}" in tick("check")
+    out = tick("check")
+    assert f"warning: watch.toml: {msg}" in out and out.count(msg) == 1, out
     out = tick("run")
     assert out.startswith("DUE") and out.count(msg) == 1, out
     assert msg in tick("check")  # still there, so still a warning
@@ -416,12 +417,14 @@ def test_an_unknown_field_wakes_once_and_the_other_checks_go_on():
 
 def test_unknown_fields_are_found_in_every_table():
     cfg = {"settings": {**DEFAULTS, "polls": 1}, "poll_s": 5, "watches": [{"name": "a"}],
+           "watch": [{"name": "b", "stall_max_min": 5}],
            "gpu": [{"host": "h", "idle_minutes": 3}, {"name": "card"}],
            "due": [{"at": "2026-01-01 00:00", "what": "read", "colour": 1}]}
     assert unknown_fields(cfg) == [
         "watch.toml: [settings]: unknown field `polls` is ignored; did you mean `poll_s`?",
         "watch.toml: unknown entry `poll_s` is ignored; it is a field of [settings]",
         "watch.toml: unknown entry `watches` is ignored; did you mean `watch`?",
+        "watch.toml: [[watch]] b: unknown field `stall_max_min` is ignored; it is a field of [settings]",
         "watch.toml: [[gpu]] h: unknown field `idle_minutes` is ignored; did you mean `idle_min`?",
         "watch.toml: [[gpu]] card: unknown field `name` is ignored; it is a field of [[watch]]",
         "watch.toml: [[due]] read: unknown field `colour` is ignored"], unknown_fields(cfg)
@@ -442,9 +445,19 @@ def test_a_due_without_its_time_is_named():
     try:
         cli.load_cfg(WATCH.parent)
     except ValueError as e:
-        assert "`at` and `what`" in str(e), e
+        assert "`at` and `what`" in str(e) and "unknown field `when`" in str(e), e
     else:
         raise AssertionError("a [[due]] without `at` was accepted")
+
+
+def test_a_file_with_only_a_misspelt_table_says_so_when_it_stops():
+    w = TMP / "state" / "only-typo" / "watch.toml"
+    w.parent.mkdir(parents=True)
+    w.write_text('[[watches]]\nname = "a"\n')
+    for env in ({**ENV, "CLAUDE_CODE_SESSION_ID": "only-typo"}, {**CENV, "CODEX_THREAD_ID": "only-typo"}):
+        p = subprocess.run([sys.executable, str(ROOT / "bin" / "tick"), "run"], env=env,
+                           capture_output=True, text=True, timeout=30)
+        assert p.returncode == 2 and "unknown entry `watches`" in p.stdout, (p.stdout, p.stderr)
 
 
 def test_done_rearms_after_the_log_is_truncated_or_replaced():

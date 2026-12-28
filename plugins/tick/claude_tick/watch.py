@@ -87,10 +87,10 @@ def unknown_fields(cfg):
     """One message per table or field the tick doesn't read. A misspelt field would otherwise
     switch its check off without a word."""
     def message(where, key, known, kind):
-        near = difflib.get_close_matches(key, known, 1)
         home = [header(t) for t, fields in FIELDS.items() if key in fields]
-        hint = (f"; did you mean `{near[0]}`?" if near else
-                f"; it is a field of {' and '.join(home)}" if home else "")
+        near = difflib.get_close_matches(key, known, 1)
+        hint = (f"; it is a field of {' and '.join(home)}" if home else
+                f"; did you mean `{near[0]}`?" if near else "")
         return f"watch.toml: {where}unknown {kind} `{key}` is ignored{hint}"
 
     found = []
@@ -99,6 +99,8 @@ def unknown_fields(cfg):
             found.append(message("", table, FIELDS, "entry"))
             continue
         for row in rows if isinstance(rows, list) else [rows]:
+            if not isinstance(row, dict):
+                continue
             owner = row.get("name") or row.get("what") or row.get("host")
             where = f"{header(table)}{f' {owner}' if owner else ''}: "
             found += [message(where, key, FIELDS[table], "field")
